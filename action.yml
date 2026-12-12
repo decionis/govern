@@ -202,7 +202,7 @@ runs:
   steps:
     - name: Govern the step
       id: gate
-      uses: decionis/agent-safe-pipeline/govern@a29fb021cf3fd8dd031aa66f4f841bfa0ecb6c71 # master, 2026-09-21 (#245)
+      uses: decionis/agent-safe-pipeline/govern@6d1cd93fd1f6fb0e17830958ea472286b327e735 # govern/v2.1.1, 2026-11-19
       with:
         api-key: ${{ inputs.api-key }}
         tenant-id: ${{ inputs.tenant-id }}
