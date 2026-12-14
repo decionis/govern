@@ -1,6 +1,6 @@
 {
   "name": "@decionis/github-action",
-  "version": "1.9.0",
+  "version": "1.10.0",
   "description": "Govern a GitHub Actions step on a Decionis Decision Dossier — gate deploys, releases, infra changes, and agent-triggered actions on a signed verdict.",
   "private": true,
   "type": "module",
@@ -19,7 +19,6 @@
   },
   "files": [
     "action.yml",
-    "install.sh",
     "src",
     "assets",
     "README.md",
@@ -28,5 +27,5 @@
     "SUPPORT.md"
   ],
   "license": "Apache-2.0",
-  "homepage": "https://decionis.com/marketplace/github"
+  "homepage": "https://decionis.ai/govern"
 }

@@ -3,12 +3,17 @@ import assert from "node:assert/strict";
 
 import {
   applyActionLabel,
-  buildGrantRequestBody,
+  buildCanonicalAuthorityRequest,
   buildPolicySource,
   buildPrCommentBody,
   buildVerifyUrl,
+  classifyCommandOutcome,
   governedByBadgeMarkdown,
+  finalizeExecutionGrant,
+  isCanonicalAuthorityEligible,
+  isCanonicalClaimEligible,
   loadPolicyFile,
+  normalizeDecision,
   resolvePayload,
   shouldExecute,
   shouldFail,
@@ -16,9 +21,91 @@ import {
   verdictTheme,
 } from "../src/index.mjs";
 
+describe("post-dispatch outcome classification", () => {
+  it("keeps nonzero arbitrary commands indeterminate because effects may have committed", () => {
+    assert.equal(classifyCommandOutcome(0), "COMMITTED");
+    assert.equal(classifyCommandOutcome(1), "INDETERMINATE");
+    assert.equal(classifyCommandOutcome(137), "INDETERMINATE");
+  });
+});
+
+describe("owned execution finalization", () => {
+  it("records the terminal command outcome against the exact claim", async () => {
+    const originalFetch = globalThis.fetch;
+    let requestBody = null;
+    globalThis.fetch = async (_url, init) => {
+      requestBody = JSON.parse(String(init.body));
+      return new Response(
+        JSON.stringify({
+          finalized: true,
+          outcome: "COMMITTED",
+          evidence_durably_queued: true,
+          reason_codes: ["COMMIT_EVIDENCE_PENDING"],
+        }),
+        { status: 200 },
+      );
+    };
+    try {
+      const result = await finalizeExecutionGrant({
+        apiBaseUrl: "https://api.example",
+        apiKey: "test-key",
+        intent: { intent_id: "intent-1" },
+        authority: { execution_token: "grant-1" },
+        claim: { claim_token: "claim-1" },
+        outcome: "COMMITTED",
+        downstreamEvidence: { executor: "decionis_github_action", exit_code: 0 },
+        timeoutMs: 1000,
+      });
+      assert.deepEqual(requestBody, {
+        execution_token: "grant-1",
+        claim_token: "claim-1",
+        outcome: "COMMITTED",
+        commit_correlation_id: "intent-1",
+        downstream_evidence: { executor: "decionis_github_action", exit_code: 0 },
+      });
+      assert.equal(result.durablyRecorded, true);
+      assert.equal(result.outcome, "COMMITTED");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("accepts lease-expiry INDETERMINATE only when evidence was durably queued", async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          finalized: false,
+          outcome: "INDETERMINATE",
+          evidence_durably_queued: true,
+          reason_codes: ["CLAIM_LEASE_EXPIRED"],
+        }),
+        { status: 409 },
+      );
+    try {
+      const result = await finalizeExecutionGrant({
+        apiBaseUrl: "https://api.example",
+        apiKey: "test-key",
+        intent: { intent_id: "intent-1" },
+        authority: { execution_token: "grant-1" },
+        claim: { claim_token: "claim-1" },
+        outcome: "COMMITTED",
+        timeoutMs: 1000,
+      });
+      assert.equal(result.durablyRecorded, true);
+      assert.equal(result.finalized, false);
+      assert.equal(result.outcome, "INDETERMINATE");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
 describe("buildPolicySource", () => {
   it("hashes content; the sha256 is the version handle", () => {
-    const a = buildPolicySource("# Policy\nblock prod on fridays\n", { path: "DECIONIS_POLICY.md" });
+    const a = buildPolicySource("# Policy\nblock prod on fridays\n", {
+      path: "DECIONIS_POLICY.md",
+    });
     assert.equal(a.type, "decionis_policy_md");
     assert.equal(a.path, "DECIONIS_POLICY.md");
     assert.match(a.sha256, /^[0-9a-f]{64}$/);
@@ -101,57 +188,208 @@ describe("shouldFail", () => {
   });
 });
 
-describe("buildGrantRequestBody", () => {
-  const prevRepo = process.env.GITHUB_REPOSITORY;
-  const prevSha = process.env.GITHUB_SHA;
-  afterEach(() => {
-    if (prevRepo === undefined) delete process.env.GITHUB_REPOSITORY;
-    else process.env.GITHUB_REPOSITORY = prevRepo;
-    if (prevSha === undefined) delete process.env.GITHUB_SHA;
-    else process.env.GITHUB_SHA = prevSha;
-  });
-  it("binds org, dossier, outcome, action, audience, and repo@sha subject", () => {
-    process.env.GITHUB_REPOSITORY = "octo/repo";
-    process.env.GITHUB_SHA = "deadbeef";
-    const body = buildGrantRequestBody({
-      orgId: "org-1",
-      dossierId: "dsr-1",
-      decision: "allow",
-      action: "production-deploy",
-      audience: "prod",
-    });
-    assert.deepEqual(body, {
-      org_id: "org-1",
-      dossier_id: "dsr-1",
-      outcome: "allow",
-      action: "production-deploy",
-      audience: "prod",
-      subject: "octo/repo@deadbeef",
-    });
-  });
-  it("omits optional fields when absent", () => {
-    delete process.env.GITHUB_REPOSITORY;
-    delete process.env.GITHUB_SHA;
-    const body = buildGrantRequestBody({ orgId: "o", dossierId: "d", decision: "allow" });
-    assert.deepEqual(body, { org_id: "o", dossier_id: "d", outcome: "allow" });
-  });
-});
-
 describe("shouldExecute (wrapped `run` command)", () => {
-  it("enforce: only an allow verdict permits execution", () => {
-    assert.equal(shouldExecute("allow", "enforce"), true);
+  it("enforce: an allow verdict plus a canonical claim permits execution", () => {
+    assert.equal(shouldExecute("allow", "enforce", true), true);
+    assert.equal(shouldExecute("allow", "enforce", false), false);
     for (const d of ["block", "deny", "escalate", "review", "restrain", ""]) {
-      assert.equal(shouldExecute(d, "enforce"), false, `enforce ${d}`);
+      assert.equal(shouldExecute(d, "enforce", true), false, `enforce ${d}`);
     }
   });
-  it("shadow: always executes (observe-only, never changes behavior)", () => {
+  it("shadow: observational verdicts cannot execute a wrapped command", () => {
     for (const d of ["allow", "block", "escalate", "review", "deny"]) {
-      assert.equal(shouldExecute(d, "shadow"), true, `shadow ${d}`);
+      assert.equal(shouldExecute(d, "shadow", true), false, `shadow ${d}`);
     }
   });
   it("is case-insensitive on the verdict", () => {
-    assert.equal(shouldExecute("ALLOW", "enforce"), true);
-    assert.equal(shouldExecute("BLOCK", "enforce"), false);
+    assert.equal(shouldExecute("ALLOW", "enforce", true), true);
+    assert.equal(shouldExecute("BLOCK", "enforce", true), false);
+  });
+});
+
+describe("normalizeDecision", () => {
+  it("maps protocol outcomes to the Action verdict vocabulary", () => {
+    assert.equal(normalizeDecision("APPROVE"), "allow");
+    assert.equal(normalizeDecision("REJECT"), "block");
+    assert.equal(normalizeDecision("REVIEW"), "review");
+    assert.equal(normalizeDecision("ESCALATE"), "escalate");
+  });
+});
+
+describe("canonical execution claim", () => {
+  const previousRepository = process.env.GITHUB_REPOSITORY;
+  const previousSha = process.env.GITHUB_SHA;
+  const previousActor = process.env.GITHUB_ACTOR;
+
+  afterEach(() => {
+    if (previousRepository === undefined) delete process.env.GITHUB_REPOSITORY;
+    else process.env.GITHUB_REPOSITORY = previousRepository;
+    if (previousSha === undefined) delete process.env.GITHUB_SHA;
+    else process.env.GITHUB_SHA = previousSha;
+    if (previousActor === undefined) delete process.env.GITHUB_ACTOR;
+    else process.env.GITHUB_ACTOR = previousActor;
+  });
+
+  function fixture() {
+    process.env.GITHUB_REPOSITORY = "decionis/example";
+    process.env.GITHUB_SHA = "deadbeef";
+    process.env.GITHUB_ACTOR = "release-bot";
+    const intent = buildCanonicalAuthorityRequest(
+      {
+        orgId: "11111111-1111-4111-8111-111111111111",
+        workflowKey: "production_deploy",
+        actionLabel: "deploy",
+        payload: { artifact: "sha256:abc" },
+        runCommand: "./deploy.sh",
+        shell: "bash",
+        grantAudience: "prod-us-east",
+      },
+      {
+        now: new Date("2026-09-07T12:00:00.000Z"),
+        intentId: "22222222-2222-4222-8222-222222222222",
+      },
+    );
+    const authority = {
+      protocol_version: "1.1",
+      status: "ALLOW",
+      should_execute: true,
+      authority_classification: "AUTHORITATIVE",
+      execution_eligible: true,
+      execution_binding_digest: `sha256:${"b".repeat(64)}`,
+      mode: "ENFORCEMENT",
+      action_hash: intent.intent_hash,
+      execution_token: "grant",
+      execution_token_expires_at: "2026-09-07T12:01:00.000Z",
+      decision_id: "decision-1",
+      dossier_id: "dossier-1",
+    };
+    const claim = {
+      valid: true,
+      should_execute: true,
+      claim_token: "c".repeat(43),
+      claim_validated_at: "2026-09-07T12:00:05.000Z",
+      claim_lease_expires_at: "2026-09-07T12:00:30.000Z",
+      evidence: { revalidated_at: "2026-09-07T12:00:04.000Z" },
+      claims: {
+        decision_id: authority.decision_id,
+        dossier_id: authority.dossier_id,
+        binding: {
+          authority_protocol_version: "1.1",
+          execution_binding_digest: authority.execution_binding_digest,
+          intent_hash: intent.intent_hash,
+          execution_correlation_id: intent.intent_id,
+        },
+      },
+    };
+    return { intent, authority, claim };
+  }
+
+  it("binds the exact command and uses an ENFORCEMENT-only canonical intent", () => {
+    const { intent } = fixture();
+    assert.equal(intent.mode, "ENFORCEMENT");
+    assert.equal(intent.action.parameters.command, "./deploy.sh");
+    assert.equal(intent.action.parameters.shell, "bash");
+    assert.equal(intent.downstream_target.environment, "prod-us-east");
+    assert.match(intent.intent_hash, /^sha256:[0-9a-f]{64}$/);
+  });
+
+  it("accepts only a live authoritative grant and matching Protocol 1.1 claim", () => {
+    const { intent, authority, claim } = fixture();
+    assert.equal(
+      isCanonicalAuthorityEligible(authority, intent, Date.parse("2026-09-07T12:00:10Z")),
+      true,
+    );
+    assert.equal(
+      isCanonicalClaimEligible(claim, intent, authority, Date.parse("2026-09-07T12:00:10Z")),
+      true,
+    );
+  });
+
+  it("rejects observational, expired, unclaimed, and unknown-version authority", () => {
+    const { intent, authority, claim } = fixture();
+    assert.equal(
+      isCanonicalAuthorityEligible(
+        { ...authority, protocol_version: "1.0" },
+        intent,
+        Date.parse("2026-09-07T12:00:10Z"),
+      ),
+      false,
+    );
+    assert.equal(
+      isCanonicalAuthorityEligible(
+        { ...authority, authority_classification: "OBSERVATIONAL" },
+        intent,
+        Date.parse("2026-09-07T12:00:10Z"),
+      ),
+      false,
+    );
+    assert.equal(
+      isCanonicalClaimEligible(
+        {
+          ...claim,
+          claims: {
+            ...claim.claims,
+            binding: {
+              ...claim.claims.binding,
+              execution_binding_digest: `sha256:${"f".repeat(64)}`,
+            },
+          },
+        },
+        intent,
+        authority,
+        Date.parse("2026-09-07T12:00:10Z"),
+      ),
+      false,
+    );
+    assert.equal(
+      isCanonicalClaimEligible(
+        { ...claim, should_execute: false },
+        intent,
+        authority,
+        Date.parse("2026-09-07T12:00:10Z"),
+      ),
+      false,
+    );
+    assert.equal(
+      isCanonicalClaimEligible(
+        { ...claim, claim_token: "" },
+        intent,
+        authority,
+        Date.parse("2026-09-07T12:00:10Z"),
+      ),
+      false,
+    );
+    assert.equal(
+      isCanonicalClaimEligible(claim, intent, authority, Date.parse("2026-09-07T12:00:30Z")),
+      false,
+    );
+    assert.equal(
+      isCanonicalClaimEligible(
+        {
+          ...claim,
+          claims: {
+            ...claim.claims,
+            binding: { ...claim.claims.binding, authority_protocol_version: "1.2" },
+          },
+        },
+        intent,
+        authority,
+        Date.parse("2026-09-07T12:00:10Z"),
+      ),
+      false,
+    );
+  });
+
+  it("rejects a claim that expires while asynchronous step setup is in progress", () => {
+    const { intent, authority, claim } = fixture();
+    assert.equal(
+      isCanonicalClaimEligible(claim, intent, authority, Date.parse("2026-09-07T12:00:29Z")),
+      true,
+    );
+    assert.equal(
+      isCanonicalClaimEligible(claim, intent, authority, Date.parse("2026-09-07T12:00:30Z")),
+      false,
+    );
   });
 });
 
@@ -239,10 +477,10 @@ describe("buildPrCommentBody", () => {
     assert.match(body, /v4\.3\.0/);
     assert.match(body, /velocity_ceiling_exceeded/);
   });
-  it("shows the shadow-mode note (never fails build) in shadow", () => {
+  it("shows the observational shadow-mode boundary", () => {
     const body = buildPrCommentBody({ ...base, runMode: "shadow" });
     assert.match(body, /Shadow mode/);
-    assert.match(body, /never fails your build/);
+    assert.match(body, /cannot authorize a wrapped command/);
   });
   it("includes attribution by default and omits it when disabled", () => {
     assert.match(buildPrCommentBody(base), /Governed by .*Decionis/);

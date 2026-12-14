@@ -6,11 +6,8 @@
 
 import { spawn } from "node:child_process";
 import { appendFile, readFile } from "node:fs/promises";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { isAbsolute, join } from "node:path";
-
-import { evaluateDecision, fetchExecutionGrant, parseDecisionResponse } from "./api-client.mjs";
-import { evaluateLocalPolicy } from "./policy-engine.mjs";
 
 /** Max policy-file bytes carried inline with a decision (content over this is
  *  referenced by hash only, never silently dropped). */
@@ -18,41 +15,16 @@ const POLICY_FILE_INLINE_LIMIT = 131072; // 128 KiB
 
 const FAIL_MODES = new Set(["block", "escalate", "block_or_escalate", "never"]);
 const RUN_MODES = new Set(["enforce", "shadow"]);
-const LOCAL_EVAL_MODES = new Set(["auto", "off", "strict"]);
-
-/** Default for the `local-eval` input — the one-line switch for fast-path semantics. */
-export const DEFAULT_LOCAL_EVAL = "auto";
-/** Longest we wait for the background pipeline after the command exits. */
-export const SHADOW_GRACE_CAP_MS = 10_000;
-/** Small allowance past the request-timeout budget for parsing/publishing. */
-export const SHADOW_GRACE_EXTRA_MS = 2_500;
-/** Bound on the best-effort dossier-recording call after a local block. */
-export const BLOCK_RECORD_CAP_MS = 5_000;
 
 /** Read an Action input (GitHub maps inputs to env vars). */
 function getInput(name, { required = false } = {}) {
-  // GitHub maps input `api-key` → env `INPUT_API-KEY`: it upper-cases and
-  // replaces spaces with `_`, but keeps hyphens (matching @actions/core). Read
-  // that form first, then fall back to the legacy hyphen→`_` form for safety.
-  const upper = name.replace(/ /g, "_").toUpperCase();
-  const value = process.env[`INPUT_${upper}`] || process.env[`INPUT_${upper.replace(/-/g, "_")}`];
+  const envKey = `INPUT_${name.toUpperCase().replace(/-/g, "_")}`;
+  const value = process.env[envKey];
   if (value === undefined || value === "") {
     if (required) throw new Error(`Decionis: missing required input '${name}'`);
     return "";
   }
   return value;
-}
-
-/**
- * Strip stray wrapping quotes (straight or smart) and surrounding whitespace
- * that sneak in when a secret is pasted as `"key"` — a credential never
- * legitimately contains them, and a smart quote (U+201C…) would otherwise crash
- * the Authorization header ("Cannot convert argument to a ByteString").
- */
-function sanitizeCredential(value) {
-  return value
-    .replace(/^[\s"'“”‘’]+/, "")
-    .replace(/[\s"'“”‘’]+$/, "");
 }
 
 function getBooleanInput(name, fallback = false) {
@@ -69,9 +41,6 @@ function logGroup(title, body) {
 }
 function logError(message) {
   console.log(`::error::${message}`);
-}
-function logWarning(message) {
-  console.log(`::warning::${message}`);
 }
 function logNotice(message) {
   console.log(`::notice::${message}`);
@@ -135,6 +104,96 @@ export function resolvePayload(rawInput, contextBuilder = buildPayloadFromContex
   }
 }
 
+const CHANGE_SUBJECT_SCHEMA = "decionis.change_subject/1";
+const CHANGE_RISKS = new Set(["low", "medium", "high", "critical"]);
+
+/**
+ * A value the change subject may carry: printable, no control characters, no surrounding space,
+ * at most `max` characters. The dossier signs the subject, so Decionis refuses anything else.
+ */
+function subjectText(value, max) {
+  if (typeof value !== "string") return null;
+  const cleaned = Array.from(value)
+    .filter((char) => {
+      const code = char.codePointAt(0) ?? 0;
+      return code > 0x1f && (code < 0x7f || code > 0x9f);
+    })
+    .join("")
+    .trim()
+    .slice(0, max)
+    .trim();
+  return cleaned === "" ? null : cleaned;
+}
+
+/**
+ * The change this step makes, as `decionis.change_subject/1` (sent as `context.change`). Every
+ * decision of one job attempt names the same `change_key`, so Decionis groups them into one change
+ * record. Null when the run does not say which repository and run it is.
+ */
+export function buildChangeSubject(env = process.env, { environment, service, risk } = {}) {
+  const repository = subjectText(env.GITHUB_REPOSITORY, 200);
+  const runId = subjectText(env.GITHUB_RUN_ID, 64);
+  if (!repository || !runId) return null;
+  const attempt = subjectText(env.GITHUB_RUN_ATTEMPT, 16) ?? "1";
+  const job = subjectText(env.GITHUB_JOB, 100) ?? "job";
+  const actor = subjectText(env.GITHUB_ACTOR, 200);
+  const workflow = subjectText(env.GITHUB_WORKFLOW, 128);
+  const serverUrl = (subjectText(env.GITHUB_SERVER_URL, 200) ?? "https://github.com").replace(
+    /\/+$/,
+    "",
+  );
+  const targetEnvironment = subjectText(environment, 64);
+  const targetService = subjectText(service, 128);
+  const stated = subjectText(risk, 16)?.toLowerCase();
+  const subject = {
+    schema: CHANGE_SUBJECT_SCHEMA,
+    surface: "github_actions",
+    change_key: `github:${repository}:${runId}:${attempt}:${job}`.slice(0, 512),
+    target: {
+      system: "github",
+      scope: repository,
+      ...(targetEnvironment ? { environment: targetEnvironment } : {}),
+      ...(targetService ? { service: targetService } : {}),
+    },
+    ...(actor
+      ? {
+          requester: {
+            kind: "workflow",
+            id: `github:${actor}`.slice(0, 256),
+            namespace: "github",
+            workflow: { name: workflow ?? job, run_id: runId },
+          },
+        }
+      : {}),
+    ...(stated && CHANGE_RISKS.has(stated) ? { risk: stated } : {}),
+    ...(serverUrl.startsWith("https://")
+      ? { links: { run_url: `${serverUrl}/${repository}/actions/runs/${runId}` } }
+      : {}),
+  };
+  return subject;
+}
+
+/**
+ * The evaluate-decision body. The change subject rides in `context.change` unless the caller's
+ * payload already names a `change` of its own, which is then left as the caller sent it.
+ */
+export function buildEvaluateRequest({ orgId, workflowKey, payload, runMode, changeSubject }) {
+  const sendSubject = Boolean(changeSubject) && !Object.hasOwn(payload, "change");
+  return {
+    org_id: orgId,
+    workflow_key: workflowKey,
+    payload,
+    ...(sendSubject ? { context: { change: changeSubject } } : {}),
+    mode: runMode === "shadow" ? "SHADOW" : "ENFORCE",
+    source: "github_actions",
+  };
+}
+
+/** A 400 that names `context.change`: the server does not accept this subject. */
+export function isChangeSubjectRefusal(status, bodyText) {
+  return status === 400 && typeof bodyText === "string" && bodyText.includes("context.change");
+}
+
 /**
  * Build the DECIONIS_POLICY.md descriptor that rides along with a decision.
  * Pure + testable: the content hash is the version handle — a changed file
@@ -190,130 +249,314 @@ export function applyActionLabel(payload, action) {
 /**
  * Decide whether the wrapped `run` command may execute.
  *
- * This is the enforcing path — Decionis runs the command itself, so it cannot
- * execute without an authorizing verdict (no skippable `if:`). In `shadow`
- * mode the command always runs: shadow observes, it must never change behavior.
- * In `enforce` mode only an `allow` verdict permits execution.
+ * A verdict is not an execution grant. The caller must also supply the result
+ * of a successful canonical pre-commit claim. Shadow is observational and can
+ * never satisfy that requirement.
  */
-export function shouldExecute(decision, runMode) {
-  if (runMode === "shadow") return true;
-  return (decision ?? "").toLowerCase() === "allow";
+export function shouldExecute(decision, runMode, claimEligible = false) {
+  return (
+    runMode === "enforce" && (decision ?? "").toLowerCase() === "allow" && claimEligible === true
+  );
+}
+
+/** Normalize API protocol outcomes into the Action's stable public verdicts. */
+export function normalizeDecision(value) {
+  const normalized = String(value ?? "")
+    .trim()
+    .toUpperCase();
+  if (normalized === "APPROVE" || normalized === "ALLOW") return "allow";
+  if (normalized === "REJECT" || normalized === "BLOCK" || normalized === "DENY") return "block";
+  if (normalized === "REVIEW" || normalized === "REQUIRE_REVIEW") return "review";
+  if (normalized === "ESCALATE") return "escalate";
+  return normalized.toLowerCase();
 }
 
 /**
- * Start the gated command through the chosen shell, streaming its output.
- * Returns immediately with the child and an `exited` promise so callers can
- * run evaluation work concurrently (speculative shadow / async notarization).
+ * Classify an arbitrary command after dispatch. A nonzero exit cannot prove
+ * that the command made no side effect, so it must not release replay scope as
+ * FAILED. Only a clean exit is positive COMMITTED evidence.
  */
-function startCommand(command, shell, extraEnv = {}) {
+export function classifyCommandOutcome(exitCode) {
+  return exitCode === 0 ? "COMMITTED" : "INDETERMINATE";
+}
+
+/** Run the gated command through the chosen shell, streaming its output. */
+function executeCommand(command, shell, extraEnv = {}) {
   const sh = (shell || "bash").trim() === "sh" ? "sh" : "bash";
   const args = ["-e", "-c", command];
-  const child = spawn(sh, args, { stdio: "inherit", env: { ...process.env, ...extraEnv } });
-  const exited = new Promise((resolve) => {
-    child.on("close", (code) => resolve(code ?? 0));
+  return new Promise((resolve) => {
+    const child = spawn(sh, args, { stdio: "inherit", env: { ...process.env, ...extraEnv } });
+    child.on("close", (code, signal) =>
+      resolve({
+        exitCode: typeof code === "number" ? code : 1,
+        outcome: typeof code !== "number" ? "INDETERMINATE" : classifyCommandOutcome(code),
+        signal: signal ?? null,
+      }),
+    );
     child.on("error", (err) => {
       logError(`Decionis could not run the gated command: ${err.message}`);
-      resolve(1);
+      resolve({ exitCode: 1, outcome: "INDETERMINATE", signal: null });
     });
   });
-  return { child, exited };
 }
 
-/** Run the gated command to completion (enforcing path convenience). */
-function executeCommand(command, shell, extraEnv = {}) {
-  return startCommand(command, shell, extraEnv).exited;
+function stableJsonStringify(value) {
+  const canonicalize = (current) => {
+    if (Array.isArray(current)) return current.map(canonicalize);
+    if (!current || typeof current !== "object") return current;
+    const normalized = {};
+    for (const key of Object.keys(current).sort()) {
+      if (current[key] !== undefined) normalized[key] = canonicalize(current[key]);
+    }
+    return normalized;
+  };
+  return JSON.stringify(canonicalize(value));
 }
 
-/** Sleep helper for bounded grace waits. */
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+function executionIntentBinding(intent) {
+  const { intent_hash: _hash, mode: _mode, evidence: _evidence, ...binding } = intent;
+  void _hash;
+  void _mode;
+  void _evidence;
+  return binding;
+}
 
-/**
- * Wrap background/observe-only work: any failure becomes a `::notice::` and
- * resolves to null. Shadow mode and async notarization must never be able to
- * change the step's exit code.
- */
-async function swallow(label, promise) {
+/** Build the exact command-bound request accepted by the canonical authority interface. */
+export function buildCanonicalAuthorityRequest(
+  { orgId, workflowKey, actionLabel, payload, runCommand, shell, grantAudience, changeSubject },
+  { now = new Date(), intentId = randomUUID() } = {},
+) {
+  const repository = process.env.GITHUB_REPOSITORY ?? "unknown-repository";
+  const sha = process.env.GITHUB_SHA ?? "unknown-ref";
+  const endpoint = `${repository}@${sha}`;
+  const binding = {
+    protocol_version: "agent-safe.intent/1",
+    tenant_id: orgId,
+    intent_id: intentId,
+    captured_at: now.toISOString(),
+    expires_at: new Date(now.getTime() + 60_000).toISOString(),
+    actor: {
+      id: (process.env.GITHUB_ACTOR || "github-actions").slice(0, 200),
+      type: "CI_WORKFLOW",
+      runtime: "github_actions",
+    },
+    action: {
+      type: runCommand ? "github.run_command" : "github.execution",
+      resource: `github:${endpoint}`,
+      parameters: {
+        workflow_key: workflowKey,
+        ...(actionLabel ? { action: actionLabel } : {}),
+        payload,
+        ...(runCommand ? { command: runCommand, shell: shell || "bash" } : {}),
+      },
+    },
+    context: {
+      ...payload,
+      ...(changeSubject && !Object.hasOwn(payload, "change") ? { change: changeSubject } : {}),
+      decionis_github_action: { workflow_key: workflowKey, repository, sha },
+    },
+    downstream_target: {
+      system: "github_actions",
+      environment: grantAudience || "production",
+      operation: runCommand ? "run_command" : "execution",
+      endpoint,
+    },
+    policy_projection: {
+      decision_type: workflowKey,
+      transaction_type: null,
+      workflow_key: workflowKey,
+      channel: "github_actions",
+    },
+  };
+  return {
+    ...binding,
+    intent_hash: `sha256:${createHash("sha256").update(stableJsonStringify(binding)).digest("hex")}`,
+    mode: "ENFORCEMENT",
+  };
+}
+
+/** A canonical authority response is grant-bearing, authoritative, and live. */
+export function isCanonicalAuthorityEligible(authority, intent, nowMs = Date.now()) {
+  const expiresAt =
+    typeof authority?.execution_token_expires_at === "string"
+      ? Date.parse(authority.execution_token_expires_at)
+      : Number.NaN;
+  return (
+    authority?.protocol_version === "1.1" &&
+    authority?.status === "ALLOW" &&
+    authority?.should_execute === true &&
+    authority?.authority_classification === "AUTHORITATIVE" &&
+    authority?.execution_eligible === true &&
+    authority?.mode === "ENFORCEMENT" &&
+    authority?.action_hash === intent.intent_hash &&
+    typeof authority?.execution_binding_digest === "string" &&
+    /^sha256:[0-9a-f]{64}$/.test(authority.execution_binding_digest) &&
+    typeof authority?.execution_token === "string" &&
+    authority.execution_token.trim().length > 0 &&
+    Number.isFinite(expiresAt) &&
+    nowMs < expiresAt
+  );
+}
+
+/** Validate the one-time claim at the last boundary before command dispatch. */
+export function isCanonicalClaimEligible(claim, intent, authority, nowMs = Date.now()) {
+  const leaseExpiresAt =
+    typeof claim?.claim_lease_expires_at === "string"
+      ? Date.parse(claim.claim_lease_expires_at)
+      : Number.NaN;
+  const validatedAt =
+    typeof claim?.claim_validated_at === "string"
+      ? Date.parse(claim.claim_validated_at)
+      : Number.NaN;
+  const evidenceRevalidatedAt =
+    typeof claim?.evidence?.revalidated_at === "string"
+      ? Date.parse(claim.evidence.revalidated_at)
+      : null;
+  const binding =
+    claim?.claims?.binding &&
+    typeof claim.claims.binding === "object" &&
+    !Array.isArray(claim.claims.binding)
+      ? claim.claims.binding
+      : null;
+  return (
+    claim?.valid === true &&
+    claim?.should_execute === true &&
+    typeof claim?.claim_token === "string" &&
+    claim.claim_token.trim().length > 0 &&
+    Number.isFinite(leaseExpiresAt) &&
+    Number.isFinite(validatedAt) &&
+    validatedAt <= nowMs &&
+    validatedAt < leaseExpiresAt &&
+    (evidenceRevalidatedAt === null ||
+      (Number.isFinite(evidenceRevalidatedAt) && evidenceRevalidatedAt <= validatedAt)) &&
+    nowMs < leaseExpiresAt &&
+    binding?.authority_protocol_version === "1.1" &&
+    binding?.execution_binding_digest === authority?.execution_binding_digest &&
+    binding?.intent_hash === intent.intent_hash &&
+    binding?.execution_correlation_id === intent.intent_id &&
+    claim?.claims?.decision_id === authority?.decision_id &&
+    claim?.claims?.dossier_id === authority?.dossier_id
+  );
+}
+
+/** Request a signed execution grant through the canonical authority interface. */
+async function fetchExecutionGrant({ apiBaseUrl, apiKey, intent, timeoutMs }) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await promise;
+    const res = await fetch(`${apiBaseUrl}/v1/authority/enforce-and-bind`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "content-type": "application/json",
+        accept: "application/json",
+        "x-decionis-source": "github_actions",
+        "idempotency-key": intent.intent_id,
+      },
+      body: JSON.stringify(intent),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      logNotice(`Execution grant not issued (HTTP ${res.status}).`);
+      return null;
+    }
+    return await res.json();
   } catch (err) {
-    logNotice(`Decionis (non-fatal) ${label}: ${err instanceof Error ? err.message : err}`);
+    logNotice(`Execution grant request failed: ${err instanceof Error ? err.message : err}`);
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
-/**
- * The single decision table for how a run reaches its verdict — the branch
- * point for the `local-eval` input. Pure + testable.
- *
- * act:  "local" = a deterministic committed rule verdict gates the run;
- *       "api"   = the blocking evaluate-decision call gates it (v1.8 path).
- * api:  what happens to the network call when act=local —
- *       "none" (strict: fully offline), "background" (notarize while the
- *       command runs), "bounded" (notarize with a capped wait), or
- *       "blocking" when act=api.
- *
- * `request-grant: true` always forces the blocking path: the signed grant
- * must exist before the command's environment is built.
- */
-export function planEvaluation({ localOutcome, localEval, requestGrant, hasRunCommand }) {
-  const deterministic = Boolean(localOutcome?.deterministic);
-  if (!deterministic || localEval === "off" || requestGrant) {
-    return { act: "api", api: "blocking" };
+/** Atomically claim and revalidate a canonical grant immediately before execution. */
+async function claimExecutionGrant({ apiBaseUrl, apiKey, intent, authority, timeoutMs }) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${apiBaseUrl}/v1/execution/claim-token`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "content-type": "application/json",
+        accept: "application/json",
+        "x-decionis-source": "github_actions",
+      },
+      body: JSON.stringify({
+        execution_token: authority.execution_token,
+        intent_hash: intent.intent_hash,
+        intent: executionIntentBinding(intent),
+        consumed_by: intent.actor.id,
+        commit_correlation_id: intent.intent_id,
+      }),
+      signal: controller.signal,
+    });
+    const body = await res.json().catch(() => null);
+    if (!res.ok) {
+      logNotice(`Execution grant claim rejected (HTTP ${res.status}).`);
+      return null;
+    }
+    return body;
+  } catch (err) {
+    logNotice(`Execution grant claim failed: ${err instanceof Error ? err.message : err}`);
+    return null;
+  } finally {
+    clearTimeout(timer);
   }
-  if (localEval === "strict") return { act: "local", api: "none" };
-  if (localOutcome.outcome === "block") return { act: "local", api: "bounded" };
-  return { act: "local", api: hasRunCommand ? "background" : "bounded" };
 }
 
-/**
- * Grace budget for the background pipeline after the command exits: whatever
- * remains of the request-timeout budget plus a small parsing allowance,
- * capped so a fast command never waits long on a slow API.
- */
-export function computeGraceMs(pipelineStartMs, nowMs, timeoutMs) {
-  const remaining = Math.max(timeoutMs - (nowMs - pipelineStartMs), 0);
-  return Math.min(remaining + SHADOW_GRACE_EXTRA_MS, SHADOW_GRACE_CAP_MS);
-}
-
-/**
- * Timing instrumentation: the speedups from local evaluation and speculative
- * execution must be visible in the log, not just real.
- */
-export function createTimeline(t0 = performance.now()) {
-  const events = [];
-  const fmt = (ms) => (ms >= 10_000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms)}ms`);
-  return {
-    events,
-    mark(label, detail) {
-      events.push({ label, detail: detail ?? null, at: performance.now() - t0 });
-    },
-    render() {
-      if (events.length === 0) return "Decionis timing — no events recorded";
-      const parts = events.map(
-        (e) => `${e.label}${e.detail ? ` ${e.detail}` : ""} +${fmt(e.at)}`,
-      );
-      return `Decionis timing — ${parts.join(" · ")}`;
-    },
-  };
-}
-
-/**
- * Build the execution-grant issue request body. Pure + testable. The grant
- * binds the authorization to this org, dossier, action, and the repo@sha that
- * triggered the run, so a target can verify exactly what was authorized.
- */
-export function buildGrantRequestBody({ orgId, dossierId, decision, action, audience }) {
-  const repo = process.env.GITHUB_REPOSITORY ?? null;
-  const sha = process.env.GITHUB_SHA ?? null;
-  const subject = repo && sha ? `${repo}@${sha}` : (repo ?? undefined);
-  return {
-    org_id: orgId,
-    dossier_id: dossierId,
-    outcome: decision,
-    ...(action ? { action } : {}),
-    ...(audience ? { audience } : {}),
-    ...(subject ? { subject } : {}),
-  };
+/** Record the owned command's terminal outcome against its exact live claim. */
+export async function finalizeExecutionGrant({
+  apiBaseUrl,
+  apiKey,
+  intent,
+  authority,
+  claim,
+  outcome,
+  downstreamEvidence,
+  timeoutMs,
+}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${apiBaseUrl}/v1/execution/finalize-token`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "content-type": "application/json",
+        accept: "application/json",
+        "x-decionis-source": "github_actions",
+      },
+      body: JSON.stringify({
+        execution_token: authority.execution_token,
+        claim_token: claim.claim_token,
+        outcome,
+        commit_correlation_id: intent.intent_id,
+        downstream_evidence: downstreamEvidence,
+      }),
+      signal: controller.signal,
+    });
+    const body = await res.json().catch(() => null);
+    const durablyRecorded =
+      body?.finalized === true ||
+      (body?.outcome === "INDETERMINATE" && body?.evidence_durably_queued === true);
+    return {
+      durablyRecorded,
+      finalized: body?.finalized === true,
+      outcome: typeof body?.outcome === "string" ? body.outcome : null,
+      reasonCodes: Array.isArray(body?.reason_codes) ? body.reason_codes : [],
+    };
+  } catch (err) {
+    logNotice(`Execution finalization failed: ${err instanceof Error ? err.message : err}`);
+    return {
+      durablyRecorded: false,
+      finalized: false,
+      outcome: null,
+      reasonCodes: ["EXECUTION_FINALIZATION_UNAVAILABLE"],
+    };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Decide whether a given verdict should fail the step under the configured mode. */
@@ -330,20 +573,15 @@ export function shouldFail(decision, failOn, runMode) {
   return d === "block" || d === "deny" || d === "denied";
 }
 
-/**
- * Build the canonical public verify URL (with `?sig=` for the OG card).
- * When a policy sha256 is provided, the link additionally pins the exact
- * repo-policy revision the decision was made under (`&policy=sha256:<hash>`)
- * — an additive query parameter the server is free to ignore.
- */
-export function buildVerifyUrl(siteBase, dossierId, signature, { policySha256 } = {}) {
+/** Build the canonical public verify URL (with `?sig=` for the OG card). */
+export function buildVerifyUrl(siteBase, dossierId, signature) {
   const base = siteBase.replace(/\/$/, "");
   const id = encodeURIComponent(dossierId);
-  const params = [];
-  if (signature) params.push(`sig=${encodeURIComponent(signature)}`);
-  params.push("source=github_actions");
-  if (policySha256) params.push(`policy=${encodeURIComponent(`sha256:${policySha256}`)}`);
-  return `${base}/verify/decision-dossiers/${id}?${params.join("&")}`;
+  if (signature) {
+    const sig = encodeURIComponent(signature);
+    return `${base}/verify/decision-dossiers/${id}?sig=${sig}&source=github_actions`;
+  }
+  return `${base}/verify/decision-dossiers/${id}?source=github_actions`;
 }
 
 // ───────────────────────── Growth / virality surface ─────────────────────────
@@ -419,7 +657,7 @@ export function buildPrCommentBody({
 
   const modeNote =
     runMode === "shadow"
-      ? "> 🟣 **Shadow mode** — recorded for review only. This check never fails your build."
+      ? "> 🟣 **Shadow mode** — observational only. It cannot authorize a wrapped command."
       : `> Enforcing — this check fails the run on \`${failOn}\`.`;
 
   const lines = [
@@ -543,14 +781,15 @@ async function maybeCommentPr({
 }
 
 async function main() {
-  const timeline = createTimeline();
+  const apiKey = getInput("api-key", { required: true });
+  const orgId = getInput("org-id", { required: true });
+  const workflowKey = getInput("workflow-key", { required: true });
   const actionLabel = getInput("action").trim();
+  const payload = applyActionLabel(resolvePayload(getInput("payload")), actionLabel);
   const failOnRaw = (getInput("fail-on") || "block").trim().toLowerCase();
   const failOn = FAIL_MODES.has(failOnRaw) ? failOnRaw : "block";
   const runModeRaw = (getInput("mode") || "enforce").trim().toLowerCase();
   const runMode = RUN_MODES.has(runModeRaw) ? runModeRaw : "enforce";
-  const localEvalRaw = (getInput("local-eval") || DEFAULT_LOCAL_EVAL).trim().toLowerCase();
-  const localEval = LOCAL_EVAL_MODES.has(localEvalRaw) ? localEvalRaw : DEFAULT_LOCAL_EVAL;
   const commentPr = getBooleanInput("comment-pr", false);
   const showAttribution = getBooleanInput("show-attribution", true);
   const runCommand = getInput("run");
@@ -560,31 +799,14 @@ async function main() {
   const apiBaseUrl = (getInput("api-base-url") || "https://api.decionis.com").replace(/\/$/, "");
   const siteBaseUrl = (getInput("site-base-url") || "https://decionis.com").replace(/\/$/, "");
   const timeoutMs = Number(getInput("request-timeout-ms") || "20000") || 20000;
-
-  // ── Shadow credential grace ─────────────────────────────────────────────
-  // In shadow mode a missing api-key/org-id/workflow-key must not fail the
-  // step: installer-injected shadow steps stay inert until secrets exist.
-  let apiKey = "";
-  let orgId = "";
-  let workflowKey = "";
-  try {
-    apiKey = sanitizeCredential(getInput("api-key", { required: true }));
-    orgId = sanitizeCredential(getInput("org-id", { required: true }));
-    workflowKey = sanitizeCredential(getInput("workflow-key", { required: true }));
-  } catch (err) {
-    if (runMode !== "shadow") throw err;
-    logNotice(
-      `Decionis shadow mode — ${err instanceof Error ? err.message : err}. ` +
-        "The gate is not configured yet; nothing is recorded and shadow never fails the step.",
-    );
-    if (runCommand) {
-      await setOutput("executed", "true");
-      process.exit(await executeCommand(runCommand, shell));
-    }
-    process.exit(0);
-  }
-
-  const payload = applyActionLabel(resolvePayload(getInput("payload")), actionLabel);
+  // The change record: every decision of this job attempt names one change.
+  let changeSubject = getBooleanInput("change-record", true)
+    ? buildChangeSubject(process.env, {
+        environment: getInput("environment"),
+        service: getInput("service"),
+        risk: getInput("risk"),
+      })
+    : null;
 
   // DECIONIS_POLICY.md convention: read the repo-local policy file (default
   // `DECIONIS_POLICY.md` at the workspace root) and inject it into the decision
@@ -619,444 +841,249 @@ async function main() {
     );
   }
 
-  // ── Local policy engine ─────────────────────────────────────────────────
-  // Evaluate the committed ```decionis rules block in-process (microseconds).
-  // The engine mirrors the server evaluator and yields a deterministic
-  // verdict only for an explicitly matched allow/block rule; everything else
-  // reports a fallback reason and defers to the API.
-  let localOutcome = null;
-  if (localEval !== "off" && policySource) {
-    if (policySource.truncated) {
-      logNotice("Decionis local engine skipped — the policy file exceeds the inline size limit.");
-    } else if (/\.ya?ml$/i.test(policySource.path ?? "")) {
-      logNotice("Decionis local engine skipped — YAML policy files are evaluated by the API.");
-    } else {
-      localOutcome = evaluateLocalPolicy(policySource.content, { payload, orgId, workflowKey });
-      timeline.mark(
-        "local eval",
-        `${localOutcome.status}${localOutcome.outcome ? ` '${localOutcome.outcome}'` : ""} in ${localOutcome.elapsedUs}µs`,
-      );
-      logGroup(
-        "Decionis local policy engine",
-        [
-          `status=${localOutcome.status} outcome=${localOutcome.outcome ?? "—"} deterministic=${localOutcome.deterministic}`,
-          `rules=${localOutcome.ruleCount} elapsed=${localOutcome.elapsedUs}µs local-eval=${localEval}`,
-          localOutcome.matchedRule
-            ? `rule: #${localOutcome.matchedRule.index + 1} "${localOutcome.matchedRule.name}" → ${localOutcome.matchedRule.action}`
-            : "",
-          localOutcome.fallbackReason ? `fallback: ${localOutcome.fallbackReason}` : "",
-          localOutcome.explanation ? `why: ${localOutcome.explanation}` : "",
-        ]
-          .filter(Boolean)
-          .join("\n"),
-      );
-    }
-  }
+  let requestBody = buildEvaluateRequest({ orgId, workflowKey, payload, runMode, changeSubject });
 
-  const plan = planEvaluation({
-    localOutcome,
-    localEval,
-    requestGrant,
-    hasRunCommand: Boolean(runCommand),
-  });
-  if (plan.act === "local") {
-    logNotice(
-      `⚡ Decionis local verdict '${localOutcome.outcome}' via rule "${localOutcome.matchedRule.name}" ` +
-        `in ${(localOutcome.elapsedUs / 1000).toFixed(2)}ms — API roundtrip ` +
-        `${plan.api === "none" ? "skipped (local-eval: strict)" : "moved off the critical path"}.`,
-    );
-  }
+  logGroup(
+    "Decionis evaluate-decision request",
+    JSON.stringify(
+      {
+        url: `${apiBaseUrl}/v1/protocol/evaluate-decision`,
+        org_id: orgId,
+        workflow_key: workflowKey,
+        mode: requestBody.mode,
+        fail_on: failOn,
+        payload_keys: Object.keys(payload),
+        change_key: requestBody.context?.change?.change_key ?? null,
+      },
+      null,
+      2,
+    ),
+  );
 
-  const requestBody = {
-    org_id: orgId,
-    workflow_key: workflowKey,
-    payload,
-    mode: runMode === "shadow" ? "SHADOW" : "ENFORCE",
-    source: "github_actions",
-  };
-
-  // ── Reporting state ──────────────────────────────────────────────────────
-  // Single-writer discipline: finalizeReport() is the only place that writes
-  // decision outputs, the (append-only) step summary, and the PR comment, and
-  // it runs exactly once per run — background work only mutates `report`.
-  const report = {
-    decision: "",
-    source: "",
-    dossierId: "",
-    signature: null,
-    policyVersion: null,
-    reasonCode: null,
-    mismatch: false,
-    finalized: false,
-  };
-  if (plan.act === "local") {
-    report.decision = localOutcome.outcome;
-    report.source = "local";
-  }
-
-  const abortController = new AbortController();
-
-  const callApi = async (boundMs = timeoutMs) => {
-    logGroup(
-      "Decionis evaluate-decision request",
-      JSON.stringify(
-        {
-          url: `${apiBaseUrl}/v1/protocol/evaluate-decision`,
-          org_id: orgId,
-          workflow_key: workflowKey,
-          mode: requestBody.mode,
-          fail_on: failOn,
-          local_eval: localEval,
-          evaluation_plan: `${plan.act}/${plan.api}`,
-          payload_keys: Object.keys(payload),
+  const evaluate = async (body) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(`${apiBaseUrl}/v1/protocol/evaluate-decision`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "content-type": "application/json",
+          accept: "application/json",
+          "x-decionis-source": "github_actions",
         },
-        null,
-        2,
-      ),
-    );
-    const startedAt = performance.now();
-    const response = await evaluateDecision({
-      apiBaseUrl,
-      apiKey,
-      body: requestBody,
-      timeoutMs: boundMs,
-      signal: abortController.signal,
-    });
-    if (!response.ok) {
-      const error = new Error(`Decionis evaluate-decision failed (${response.status})`);
-      // @ts-ignore — carried for the enforce-path error log
-      error.status = response.status;
-      // @ts-ignore
-      error.bodyText = response.bodyText;
-      throw error;
-    }
-    const parsed = parseDecisionResponse(response.data);
-    timeline.mark("API verdict", `'${parsed.decision}' in ${Math.round(performance.now() - startedAt)}ms`);
-    return parsed;
-  };
-
-  const adoptApiVerdict = (parsed, { authoritative }) => {
-    report.dossierId = parsed.dossierId;
-    report.signature = parsed.signature;
-    report.policyVersion = parsed.policyVersion;
-    report.reasonCode = parsed.reasonCode;
-    if (authoritative) {
-      report.decision = parsed.decision;
-      report.source = "api";
-    }
-    if (localOutcome?.deterministic && parsed.decision && parsed.decision !== localOutcome.outcome) {
-      report.mismatch = true;
-      logWarning(
-        `Decionis verdict mismatch — local rule verdict '${localOutcome.outcome}'${authoritative ? "" : " (already acted on)"} ` +
-          `vs API verdict '${parsed.decision}'. The signed dossier records the API verdict; ` +
-          "review org-level policy or set local-eval: off for this workflow.",
-      );
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
     }
   };
+  let response = await evaluate(requestBody);
 
-  const finalizeReport = async () => {
-    if (report.finalized) return;
-    report.finalized = true;
-    const verifyUrl = report.dossierId
-      ? buildVerifyUrl(siteBaseUrl, report.dossierId, report.signature, {
-          policySha256: policySource?.sha256,
-        })
-      : "";
-    const badgeMarkdown = governedByBadgeMarkdown(verifyUrl || ACTION_URL);
-    await Promise.all([
-      setOutput("decision", report.decision),
-      setOutput("decision-source", report.source),
-      setOutput("dossier-id", report.dossierId),
-      setOutput("verify-url", verifyUrl),
-      setOutput("policy-version", report.policyVersion ?? ""),
-      setOutput("reason-code", report.reasonCode ?? ""),
-      setOutput("badge-markdown", badgeMarkdown),
-      setOutput("verdict-mismatch", report.mismatch ? "true" : "false"),
-    ]);
-
-    const theme = verdictTheme(report.decision);
-    await writeSummary(
-      [
-        `## ${theme.emoji} Decionis Action Gate${actionLabel ? ` · \`${actionLabel}\`` : ""}: ${theme.label}`,
-        "",
-        `<img alt="Decionis verdict: ${theme.label}" src="${verdictBadgeUrl(report.decision)}" />`,
-        "",
-        "| | |",
-        "| --- | --- |",
-        `| **Verdict** | \`${report.decision || "unknown"}\` |`,
-        report.source === "local"
-          ? `| **Source** | ⚡ local rule "${localOutcome.matchedRule.name}" in ${localOutcome.elapsedUs}µs |`
-          : report.source
-            ? `| **Source** | \`${report.source}\` |`
-            : "",
-        `| **Policy** | \`${report.policyVersion ?? "—"}\` |`,
-        report.reasonCode ? `| **Reason** | \`${report.reasonCode}\` |` : "",
-        report.dossierId ? `| **Dossier** | \`${report.dossierId}\` |` : "",
-        `| **Mode** | \`${runMode}\`${runMode === "shadow" ? " — never fails the build" : ` · fail-on \`${failOn}\``} |`,
-        "",
-        report.mismatch
-          ? "> ⚠️ The API verdict differed from the local rule verdict (`verdict-mismatch=true`) — review org-level policy."
-          : "",
-        verifyUrl
-          ? `**[🔎 Verify this decision →](${verifyUrl})** — signed, tamper-evident proof${policySource ? ", pinned to this repo's policy revision" : ""}.`
-          : "",
-        "",
-        "<details><summary>📌 Add the “Governed by Decionis” badge to your README</summary>",
-        "",
-        "```markdown",
-        governedByBadgeMarkdown(),
-        "```",
-        "",
-        `Gate your own deploys, releases, and infra changes → [**decionis/govern**](${ACTION_URL})`,
-        "</details>",
-      ]
-        .filter(Boolean)
-        .join("\n"),
-    );
-
-    if (report.decision) {
+  if (!response.ok && requestBody.context?.change) {
+    const text = await response
+      .clone()
+      .text()
+      .catch(() => "");
+    // A server that does not accept this subject still decides; the gate never fails on it.
+    if (isChangeSubjectRefusal(response.status, text)) {
       logNotice(
-        `Decionis verdict: ${report.decision} (${report.source}${report.dossierId ? `, dossier ${report.dossierId}` : ""})`,
+        `Decionis did not accept the change subject (${text.slice(0, 300)}); deciding without a change record.`,
       );
+      changeSubject = null;
+      requestBody = buildEvaluateRequest({ orgId, workflowKey, payload, runMode, changeSubject });
+      response = await evaluate(requestBody);
     }
-
-    await maybeCommentPr({
-      enabled: commentPr,
-      decision: report.decision,
-      dossierId: report.dossierId,
-      verifyUrl,
-      policyVersion: report.policyVersion,
-      reasonCode: report.reasonCode,
-      runMode,
-      failOn,
-      actionLabel,
-      showAttribution,
-    });
-  };
-
-  // ── Branch A: speculative shadow ─────────────────────────────────────────
-  // The verdict can never change behavior in shadow, so the command starts
-  // IMMEDIATELY and the whole evaluation pipeline runs in the background.
-  // The step's exit code is exactly the command's exit code — evaluation
-  // failures are notices, never errors.
-  if (runMode === "shadow" && runCommand && !requestGrant) {
-    const { exited } = startCommand(runCommand, shell, {});
-    timeline.mark("command started");
-    logNotice(
-      "🟣 Decionis shadow mode — command started immediately; the verdict resolves in the background.",
-    );
-    await setOutput("executed", "true");
-    const pipelineStart = performance.now();
-    const pipeline = swallow(
-      "shadow evaluation",
-      (async () => {
-        if (plan.act === "local" && plan.api === "none") return; // strict: fully offline
-        adoptApiVerdict(await callApi(), { authoritative: true });
-      })(),
-    );
-    const code = await exited;
-    timeline.mark("command exited", `code ${code}`);
-    const graceMs = computeGraceMs(pipelineStart, performance.now(), timeoutMs);
-    const pending = await Promise.race([
-      pipeline.then(() => false),
-      sleep(graceMs).then(() => true),
-    ]);
-    if (pending) {
-      abortController.abort();
-      logNotice(
-        `Decionis shadow verdict still pending after the ${Math.round(graceMs)}ms grace window — completing with the command's exit code.`,
-      );
-    }
-    await finalizeReport();
-    logNotice(timeline.render());
-    process.exit(code);
   }
 
-  // ── Branch B: shadow, verdict-only ───────────────────────────────────────
-  if (runMode === "shadow" && !runCommand && !requestGrant) {
-    await swallow(
-      "shadow evaluation",
-      (async () => {
-        if (plan.act === "local" && plan.api === "none") return;
-        adoptApiVerdict(await callApi(), { authoritative: true });
-      })(),
-    );
-    await finalizeReport();
-    logNotice(timeline.render());
-    return; // shadow never fails — not even on API errors
+  if (!response.ok) {
+    const text = await response.text().catch(() => "");
+    logError(`Decionis API returned ${response.status}: ${text.slice(0, 600)}`);
+    throw new Error(`Decionis evaluate-decision failed (${response.status})`);
   }
 
-  // ── Branch C/D: enforce, gated by a deterministic local verdict ──────────
-  if (plan.act === "local" && runMode === "enforce") {
-    if (localOutcome.outcome === "block") {
-      // Best-effort dossier recording, tightly bounded: nothing is waiting to
-      // run, but the block should still leave a signed audit trail.
-      if (plan.api === "bounded") {
-        const parsed = await swallow(
-          "dossier recording",
-          callApi(Math.min(timeoutMs, BLOCK_RECORD_CAP_MS)),
-        );
-        if (parsed) adoptApiVerdict(parsed, { authoritative: false });
-      }
-      await finalizeReport();
-      logNotice(timeline.render());
-      if (runCommand) {
-        await setOutput("executed", "false");
-        logError(
-          `Decionis BLOCKED execution locally (rule "${localOutcome.matchedRule.name}", mode=${runMode}). ` +
-            `The gated command was NOT run.${report.dossierId ? ` Dossier: ${report.dossierId}` : ""}`,
-        );
-        process.exit(1);
-      }
-      if (shouldFail("block", failOn, runMode)) {
-        logError(
-          `Decionis blocked this step locally (verdict=block, rule "${localOutcome.matchedRule.name}", fail-on=${failOn}).`,
-        );
-        process.exit(1);
-      }
-      return;
-    }
+  const data = await response.json();
+  const decision = normalizeDecision(data?.decision ?? data?.outcome);
+  const dossierId = String(data?.dossier_id ?? data?.dossier?.dossier_id ?? "");
+  const signature = data?.verification?.signature ?? data?.signature ?? null;
+  const policyVersion = data?.policy_version ?? data?.dossier?.policy_version ?? null;
+  const reasonCode =
+    (Array.isArray(data?.reason_codes) && data.reason_codes[0]) ?? data?.reason_code ?? null;
+  const verifyUrl = dossierId ? buildVerifyUrl(siteBaseUrl, dossierId, signature) : "";
+  const badgeMarkdown = governedByBadgeMarkdown(verifyUrl || ACTION_URL);
 
-    // Local allow.
-    if (runCommand) {
-      logNotice("Decionis authorized execution locally — running the gated command.");
-      if (plan.api === "none") {
-        await finalizeReport();
-        await setOutput("executed", "true");
-        timeline.mark("command started");
-        const code = await executeCommand(runCommand, shell, {});
-        timeline.mark("command exited", `code ${code}`);
-        logNotice(timeline.render());
-        process.exit(code);
-      }
-      // auto: start the command now, notarize while it runs.
-      const { exited } = startCommand(runCommand, shell, {});
-      timeline.mark("command started");
-      await setOutput("executed", "true");
-      const pipelineStart = performance.now();
-      const pipeline = swallow(
-        "notarization",
-        (async () => {
-          adoptApiVerdict(await callApi(), { authoritative: false });
-        })(),
-      );
-      const code = await exited;
-      timeline.mark("command exited", `code ${code}`);
-      const graceMs = computeGraceMs(pipelineStart, performance.now(), timeoutMs);
-      const pending = await Promise.race([
-        pipeline.then(() => false),
-        sleep(graceMs).then(() => true),
-      ]);
-      if (pending) {
-        abortController.abort();
-        logNotice(
-          `Decionis notarization still pending after the ${Math.round(graceMs)}ms grace window — completing with the command's exit code.`,
-        );
-      }
-      await finalizeReport();
-      logNotice(timeline.render());
-      process.exit(code);
-    }
+  await Promise.all([
+    setOutput("decision", decision),
+    setOutput("dossier-id", dossierId),
+    setOutput("verify-url", verifyUrl),
+    setOutput("policy-version", policyVersion ?? ""),
+    setOutput("reason-code", reasonCode ?? ""),
+    setOutput("badge-markdown", badgeMarkdown),
+  ]);
 
-    // Local allow, verdict-only: notarize with a bounded wait, never fail.
-    if (plan.api !== "none") {
-      const parsed = await swallow("notarization", callApi());
-      if (parsed) adoptApiVerdict(parsed, { authoritative: false });
-    }
-    await finalizeReport();
-    logNotice(timeline.render());
-    return; // an allow verdict never fails the step
-  }
+  const theme = verdictTheme(decision);
+  await writeSummary(
+    [
+      `## ${theme.emoji} Decionis Action Gate${actionLabel ? ` · \`${actionLabel}\`` : ""}: ${theme.label}`,
+      "",
+      `<img alt="Decionis verdict: ${theme.label}" src="${verdictBadgeUrl(decision)}" />`,
+      "",
+      "| | |",
+      "| --- | --- |",
+      `| **Verdict** | \`${decision || "unknown"}\` |`,
+      `| **Policy** | \`${policyVersion ?? "—"}\` |`,
+      reasonCode ? `| **Reason** | \`${reasonCode}\` |` : "",
+      dossierId ? `| **Dossier** | \`${dossierId}\` |` : "",
+      `| **Mode** | \`${runMode}\`${runMode === "shadow" ? " — observational; no wrapped execution authority" : ` · fail-on \`${failOn}\``} |`,
+      "",
+      verifyUrl
+        ? `**[🔎 Verify this decision →](${verifyUrl})** — signed, tamper-evident proof.`
+        : "",
+      "",
+      "<details><summary>📌 Add the “Governed by Decionis” badge to your README</summary>",
+      "",
+      "```markdown",
+      governedByBadgeMarkdown(),
+      "```",
+      "",
+      `Gate your own deploys, releases, and infra changes → [**decionis/govern**](${ACTION_URL})`,
+      "</details>",
+    ]
+      .filter(Boolean)
+      .join("\n"),
+  );
 
-  // ── Branch E: blocking API path (v1.8 semantics) ─────────────────────────
-  // Reached on: local-eval off, no/indeterminate local verdict, matched
-  // escalate/restrain, request-grant, or YAML/truncated/absent policy files.
-  let apiVerdict;
-  try {
-    apiVerdict = await callApi();
-  } catch (err) {
-    if (runMode === "shadow") {
-      logNotice(
-        `Decionis shadow mode — evaluation unavailable (${err instanceof Error ? err.message : err}); shadow never fails the step.`,
-      );
-      await finalizeReport();
-      if (runCommand) {
-        await setOutput("executed", "true");
-        process.exit(await executeCommand(runCommand, shell));
-      }
-      return;
-    }
-    // @ts-ignore — status/bodyText attached by callApi for HTTP failures
-    if (err?.status) logError(`Decionis API returned ${err.status}: ${String(err.bodyText ?? "").slice(0, 600)}`);
-    throw err;
-  }
-  adoptApiVerdict(apiVerdict, { authoritative: true });
-  await finalizeReport();
+  if (decision) logNotice(`Decionis verdict: ${decision} (dossier ${dossierId || "—"})`);
 
-  // ── Execution Grant (Governor Layer) ────────────────────────────────────
-  // On an authorizing verdict, request a short-lived signed grant. Targets
-  // verify it before acting, so execution can't proceed without a Decionis
-  // verdict even if the workflow gate is bypassed.
+  await maybeCommentPr({
+    enabled: commentPr,
+    decision,
+    dossierId,
+    verifyUrl,
+    policyVersion,
+    reasonCode,
+    runMode,
+    failOn,
+    actionLabel,
+    showAttribution,
+  });
+
+  // ── Execution Authority Interface ───────────────────────────────────────
+  // A verdict is evidence, not a grant. Wrapped commands always take the
+  // canonical exact-action path and atomically claim immediately before the
+  // shell boundary. `request-grant` retains its output-only use for workflows
+  // whose downstream target performs the claim itself.
   const grantEnv = {};
-  if (requestGrant && report.decision === "allow" && report.dossierId) {
-    const grant = await fetchExecutionGrant({
+  let canonicalIntent = null;
+  let canonicalAuthority = null;
+  let executionClaim = null;
+  if ((requestGrant || Boolean(runCommand)) && decision === "allow" && runMode === "enforce") {
+    canonicalIntent = buildCanonicalAuthorityRequest({
+      orgId,
+      workflowKey,
+      actionLabel,
+      payload,
+      runCommand,
+      shell,
+      grantAudience,
+      changeSubject,
+    });
+    canonicalAuthority = await fetchExecutionGrant({
       apiBaseUrl,
       apiKey,
       timeoutMs,
-      logNotice,
-      body: buildGrantRequestBody({
-        orgId,
-        dossierId: report.dossierId,
-        decision: report.decision,
-        action: actionLabel,
-        audience: grantAudience,
-      }),
+      intent: canonicalIntent,
     });
-    if (grant?.execution_grant) {
-      await setOutput("execution-grant", grant.execution_grant);
-      await setOutput("grant-expires-at", grant.expires_at ?? "");
-      grantEnv.DECIONIS_EXECUTION_GRANT = grant.execution_grant;
-      grantEnv.DECIONIS_GRANT_VERIFY_URL = `${apiBaseUrl}/v1${grant.jwks_url ?? "/.well-known/decionis-execution-grant-jwks.json"}`;
-      logNotice(`Execution grant issued (expires ${grant.expires_at ?? "soon"}).`);
+    if (isCanonicalAuthorityEligible(canonicalAuthority, canonicalIntent)) {
+      await setOutput("execution-grant", canonicalAuthority.execution_token);
+      await setOutput("grant-expires-at", canonicalAuthority.execution_token_expires_at);
+      grantEnv.DECIONIS_EXECUTION_GRANT = canonicalAuthority.execution_token;
+      grantEnv.DECIONIS_EXECUTION_CORRELATION_ID = canonicalIntent.intent_id;
+      logNotice(
+        `Execution grant issued (expires ${canonicalAuthority.execution_token_expires_at}).`,
+      );
+      if (runCommand) {
+        executionClaim = await claimExecutionGrant({
+          apiBaseUrl,
+          apiKey,
+          timeoutMs,
+          intent: canonicalIntent,
+          authority: canonicalAuthority,
+        });
+        if (isCanonicalClaimEligible(executionClaim, canonicalIntent, canonicalAuthority)) {
+          grantEnv.DECIONIS_EXECUTION_CLAIM_TOKEN = executionClaim.claim_token;
+          grantEnv.DECIONIS_EXECUTION_CLAIM_LEASE_EXPIRES_AT =
+            executionClaim.claim_lease_expires_at;
+        }
+      }
     }
   }
 
   // ── Enforcing path ──────────────────────────────────────────────────────
   // When a `run` command is supplied, Decionis OWNS the execution: the command
-  // runs through this Action, so it cannot execute without an authorizing
-  // verdict. There is no skippable `if:` to delete. The grant (if any) is in
-  // the command's env as DECIONIS_EXECUTION_GRANT for the target to verify.
+  // runs through this Action, so it cannot execute without a canonical grant
+  // and live pre-commit claim. Shadow is observational and therefore cannot
+  // run a wrapped command; use the advisory path for shadow telemetry.
   if (runCommand) {
-    const authorized = shouldExecute(report.decision, runMode);
-    await setOutput("executed", authorized ? "true" : "false");
-    if (!authorized) {
+    const initiallyClaimEligible =
+      canonicalIntent !== null &&
+      canonicalAuthority !== null &&
+      isCanonicalClaimEligible(executionClaim, canonicalIntent, canonicalAuthority);
+    if (!shouldExecute(decision, runMode, initiallyClaimEligible)) {
+      await setOutput("executed", "false");
       logError(
-        `Decionis BLOCKED execution (verdict=${report.decision}, mode=${runMode}). The gated command was NOT run. Dossier: ${report.dossierId}`,
+        `Decionis BLOCKED execution: no live canonical pre-commit claim (verdict=${decision}, mode=${runMode}). The gated command was NOT run. Dossier: ${dossierId}`,
       );
       process.exit(1);
     }
-    logNotice(
-      runMode === "shadow"
-        ? "Decionis shadow mode — running the gated command (observe-only)."
-        : "Decionis authorized execution — running the gated command.",
+    // Output persistence is I/O and may consume a short lease. Recheck after
+    // every await, immediately before the synchronous spawn boundary.
+    await setOutput("executed", "true");
+    const claimStillLive = isCanonicalClaimEligible(
+      executionClaim,
+      canonicalIntent,
+      canonicalAuthority,
     );
-    timeline.mark("command started");
-    const code = await executeCommand(runCommand, shell, grantEnv);
-    timeline.mark("command exited", `code ${code}`);
-    logNotice(timeline.render());
-    process.exit(code);
+    if (!claimStillLive) {
+      await setOutput("executed", "false");
+      logError("Decionis BLOCKED execution: the claim lease expired during step setup.");
+      process.exit(1);
+    }
+    logNotice("Decionis authority claimed — running the exact bound command.");
+    const execution = await executeCommand(runCommand, shell, grantEnv);
+    const finalization = await finalizeExecutionGrant({
+      apiBaseUrl,
+      apiKey,
+      intent: canonicalIntent,
+      authority: canonicalAuthority,
+      claim: executionClaim,
+      outcome: execution.outcome,
+      downstreamEvidence: {
+        executor: "decionis_github_action",
+        exit_code: execution.exitCode,
+        signal: execution.signal,
+      },
+      timeoutMs,
+    });
+    if (!finalization.durablyRecorded || finalization.outcome !== execution.outcome) {
+      logError(
+        `Decionis could not close execution evidence (requested=${execution.outcome}, recorded=${finalization.outcome ?? "none"}, reasons=${finalization.reasonCodes.join(",")}).`,
+      );
+      process.exit(execution.exitCode === 0 ? 1 : execution.exitCode);
+    }
+    process.exit(execution.exitCode);
   }
 
   // ── Advisory path (no `run`) ────────────────────────────────────────────
   // Verdict-only: sets outputs for a downstream `if:`. Note this guard is
   // advisory and can be removed — prefer the `run` wrapper above to enforce.
-  if (shouldFail(report.decision, failOn, runMode)) {
+  if (shouldFail(decision, failOn, runMode)) {
     logError(
-      `Decionis blocked this step (verdict=${report.decision}, fail-on=${failOn}, mode=${runMode}). Dossier: ${report.dossierId}`,
+      `Decionis blocked this step (verdict=${decision}, fail-on=${failOn}, mode=${runMode}). Dossier: ${dossierId}`,
     );
     process.exit(1);
   }
-  logNotice(timeline.render());
 }
 
 const isMain = (() => {
