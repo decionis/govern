@@ -10,7 +10,7 @@ branding:
   color: "purple"
 
 # This is the Marketplace address of Govern. The gate itself lives in
-# decionis/agent-safe-pipeline under govern/, the reference implementation of
+# decionis/agentsafe under govern/, the reference implementation of
 # the Decionis execution contract; this action carries the listing's metadata
 # and delegates every input and output to that action at a pinned commit.
 # The pinned action downloads the release binary its commit names and
@@ -202,7 +202,7 @@ runs:
   steps:
     - name: Govern the step
       id: gate
-      uses: decionis/agent-safe-pipeline/govern@6d1cd93fd1f6fb0e17830958ea472286b327e735 # govern/v2.1.1, 2026-11-19
+      uses: decionis/agentsafe/govern@6d1cd93fd1f6fb0e17830958ea472286b327e735 # govern/v2.1.1, 2026-11-19
       with:
         api-key: ${{ inputs.api-key }}
         tenant-id: ${{ inputs.tenant-id }}

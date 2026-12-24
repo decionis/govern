@@ -14,7 +14,7 @@ We acknowledge reports within **2 business days** and aim to provide a remediati
 ## Scope
 
 - `action.yml` in this repository, which delegates to the gate at a pinned commit.
-- The gate itself, `govern/` in [decionis/agent-safe-pipeline](https://github.com/decionis/agent-safe-pipeline), whose [security policy](https://github.com/decionis/agent-safe-pipeline/security/policy) covers it: report there for the binary, the installer, the release archives and the contract client.
+- The gate itself, `govern/` in [decionis/agentsafe](https://github.com/decionis/agentsafe), whose [security policy](https://github.com/decionis/agentsafe/security/policy) covers it: report there for the binary, the installer, the release archives and the contract client.
 - The Decionis APIs the gate calls (`api.decionis.com`): enforce-and-bind, the escalation status, claim-token and finalize-token.
 
 ## What the action handles

@@ -4,7 +4,7 @@
 agent's action — with a signed Decision Dossier of it.**
 
 [![Marketplace](https://img.shields.io/github/v/release/decionis/govern?label=marketplace&logo=githubactions&logoColor=white&color=6D28D9)](https://github.com/marketplace/actions/decionis-action-gate)
-[![Governed by Decionis](https://img.shields.io/badge/Governed%20by-Decionis-6D28D9?logo=shield&logoColor=white)](https://github.com/decionis/agent-safe-pipeline/tree/master/govern)
+[![Governed by Decionis](https://img.shields.io/badge/Governed%20by-Decionis-6D28D9?logo=shield&logoColor=white)](https://github.com/decionis/agentsafe/tree/master/govern)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](./LICENSE)
 
 ```yaml
@@ -28,14 +28,14 @@ Decionis that cannot be reached is a refusal, and the command does not run.
 
 This repository is the Marketplace address. The gate itself — one Go binary for GitHub Actions,
 GitLab CI, Jenkins and any other runner, speaking the Decionis execution contract the
-[AgentSafe runtime](https://github.com/decionis/agent-safe-pipeline) speaks — lives in
-[`decionis/agent-safe-pipeline` under `govern/`](https://github.com/decionis/agent-safe-pipeline/tree/master/govern),
-with its tests, its releases and its page, [docs/govern.md](https://github.com/decionis/agent-safe-pipeline/blob/master/docs/govern.md).
+[AgentSafe runtime](https://github.com/decionis/agentsafe) speaks — lives in
+[`decionis/agentsafe` under `govern/`](https://github.com/decionis/agentsafe/tree/master/govern),
+with its tests, its releases and its page, [docs/govern.md](https://github.com/decionis/agentsafe/blob/master/docs/govern.md).
 [`action.yml`](./action.yml) here carries the listing's metadata and delegates every input and
 output to that action at a pinned commit, which downloads the release binary its commit names and
 verifies it before running.
 
-- Every input, output, exit code and runner surface: [the gate's README](https://github.com/decionis/agent-safe-pipeline/blob/master/govern/README.md).
+- Every input, output, exit code and runner surface: [the gate's README](https://github.com/decionis/agentsafe/blob/master/govern/README.md).
 - The recipes in [`examples/`](./examples) are copies of the gate's: a deploy, `terraform apply`
   on the plan's blast radius, a release held for the release manager, shadow comments on every
   pull request, agent-authored pull requests, Dependabot auto-merge.
