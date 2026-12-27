@@ -38,7 +38,10 @@ verifies it before running.
 - Every input, output, exit code and runner surface: [the gate's README](https://github.com/decionis/agentsafe/blob/master/govern/README.md).
 - The recipes in [`examples/`](./examples) are copies of the gate's: a deploy, `terraform apply`
   on the plan's blast radius, a release held for the release manager, shadow comments on every
-  pull request, agent-authored pull requests, Dependabot auto-merge.
+  pull request, Dependabot auto-merge.
+- Agent-authored pull requests aren't a workflow recipe any more. Whether an agent wrote a change,
+  and what it weakened, are facts Decionis reads from GitHub itself, never values a workflow
+  sends. Govern for GitHub does that through its GitHub App, whose registration is pending.
 - Starting a repository: install the binary and run `govern init`, which writes a shadow-mode
   workflow and a `DECIONIS_POLICY.md` and touches nothing else.
 
