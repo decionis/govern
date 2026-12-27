@@ -1,0 +1,50 @@
+<p>
+  <b>governRun</b>: Govern for Jenkins. Asks Decionis for ALLOW, ESCALATE or BLOCK before a command
+  runs, and keeps a signed Decision Dossier of the verdict. It downloads the pinned <code>govern</code>
+  release for this agent (Linux, macOS or Windows), checks its SHA-256 against the library's pin and
+  the release's <code>SHA256SUMS</code>, and runs <code>govern run</code> or <code>govern terraform</code>
+  inside <code>withCredentials</code>.
+</p>
+<p>
+  In <code>enforce</code> mode (the default) the command runs only on an ALLOW whose single-use grant
+  this step claimed. In <code>shadow</code> mode it runs at once and the verdict is recorded beside it.
+</p>
+<pre>
+def verdict = governRun(
+  action: 'production-deploy',
+  environment: 'production',
+  payload: [service: 'api'],
+  run: './scripts/deploy.sh'
+)
+echo "${verdict.decision} ${verdict.dossierId}"
+</pre>
+<dl>
+  <dt>command</dt><dd><code>run</code> (default) or <code>terraform</code> (Govern 2.3.0 or later).</dd>
+  <dt>mode</dt><dd><code>enforce</code> (default) or <code>shadow</code>.</dd>
+  <dt>action</dt><dd>The action's type, for example <code>production-deploy</code>. Default <code>workflow.step</code>.</dd>
+  <dt>environment, resource</dt><dd>Where it lands and what it acts on.</dd>
+  <dt>payload</dt><dd>A map or a JSON object string of the action's parameters.</dd>
+  <dt>run</dt><dd>The command to gate, as one shell line. Empty: ask for a verdict only.</dd>
+  <dt>args</dt><dd>A list of more arguments for the govern command, for example <code>govern terraform</code>'s flags.</dd>
+  <dt>shell</dt><dd><code>bash</code>, <code>sh</code>, <code>pwsh</code>, <code>powershell</code> or <code>cmd</code>. Default: bash, or PowerShell on Windows.</dd>
+  <dt>failOn</dt><dd>For a step without <code>run</code>: <code>block</code> (default), <code>escalate</code>, <code>block_or_escalate</code>, <code>never</code>.</dd>
+  <dt>escalation, approver, approverRole</dt><dd><code>managed</code> holds the step on an ESCALATE while the approver decides through Decionis.</dd>
+  <dt>policyFile</dt><dd>Default <code>DECIONIS_POLICY.md</code>; <code>''</code> sends none.</dd>
+  <dt>ai</dt><dd><code>on</code> (default) or <code>off</code>.</dd>
+  <dt>apiKeyCredentialsId</dt><dd>A Secret text credential holding the API key. Default <code>decionis-api-key</code>.</dd>
+  <dt>workspaceIdCredentialsId</dt><dd>A Secret text credential holding the workspace id. Default <code>decionis-workspace-id</code>.</dd>
+  <dt>workspaceId</dt><dd>Or the workspace id itself; it isn't a secret.</dd>
+  <dt>apiUrl</dt><dd>Default <code>https://api.decionis.com</code>.</dd>
+  <dt>timeout, intentTtl, report</dt><dd>Per call (<code>20s</code>), the intent's lifetime (<code>5m</code> at most), and a path for the JSON record.</dd>
+  <dt>propagate</dt><dd><code>true</code> (default): a non-zero exit fails the build. <code>false</code>: return it in <code>status</code>.</dd>
+  <dt>releaseBaseUrl</dt><dd>An https mirror of the release downloads; the pin still decides what runs.</dd>
+</dl>
+<p>
+  Returns a map: <code>status</code>, <code>decision</code>, <code>decisionId</code>, <code>dossierId</code>,
+  <code>dossierUrl</code>, <code>verifyUrl</code>, <code>intentId</code>, <code>intentHash</code>,
+  <code>reasonCodes</code>, <code>policyVersion</code>, <code>policySha256</code>, <code>policyPath</code>,
+  <code>mode</code>, <code>failClosed</code>, <code>executed</code>, <code>claimed</code>, <code>exitCode</code>,
+  <code>outcome</code>, <code>finalization</code>, <code>badgeMarkdown</code>, <code>governVersion</code>.
+  The same values are set in <code>env</code> as <code>GOVERN_DECISION</code>, <code>GOVERN_DOSSIER_ID</code>
+  and so on, plus <code>GOVERN_STATUS</code>.
+</p>

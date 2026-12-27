@@ -1,0 +1,95 @@
+{
+  "manifestVersion": 1,
+  "id": "govern",
+  "name": "Decionis Govern",
+  "version": "2.0.0",
+  "publisher": "decionis",
+  "public": false,
+  "description": "ALLOW, ESCALATE or BLOCK before a pipeline step runs, with a signed Decision Dossier of every verdict.",
+  "categories": ["Azure Pipelines"],
+  "tags": ["Decionis", "Govern", "deploy gate", "approvals", "checks", "terraform", "AI agents", "audit"],
+  "targets": [{ "id": "Microsoft.VisualStudio.Services" }],
+  "icons": { "default": "images/icon.png" },
+  "galleryFlags": ["Preview"],
+  "content": {
+    "details": { "path": "README.md" }
+  },
+  "links": {
+    "getstarted": { "uri": "https://decionis.ai/#govern" },
+    "learn": { "uri": "https://github.com/decionis/govern/tree/main/azure-devops" },
+    "support": { "uri": "https://github.com/decionis/govern/blob/main/SUPPORT.md" },
+    "license": { "uri": "https://github.com/decionis/govern/blob/main/LICENSE" },
+    "privacypolicy": { "uri": "https://decionis.com/privacy" }
+  },
+  "repository": { "type": "git", "uri": "https://github.com/decionis/govern" },
+  "branding": { "color": "#6D28D9", "theme": "dark" },
+  "files": [
+    { "path": "images/icon.png", "addressable": true },
+    { "path": "build/govern" },
+    { "path": "tasks/governcheck" }
+  ],
+  "contributions": [
+    {
+      "id": "decionis-service-endpoint",
+      "description": "A connection to Decionis: the API URL, the workspace id and the API key.",
+      "type": "ms.vss-endpoint.service-endpoint-type",
+      "targets": ["ms.vss-endpoint.endpoint-types"],
+      "properties": {
+        "name": "decionis",
+        "displayName": "Decionis",
+        "icon": "images/icon.png",
+        "url": {
+          "displayName": "API URL",
+          "value": "https://api.decionis.com",
+          "helpText": "The Decionis API. Keep https://api.decionis.com unless you run your own."
+        },
+        "inputDescriptors": [
+          {
+            "id": "workspaceId",
+            "name": "Workspace id",
+            "description": "The workspace the API key belongs to, a UUID. It's on the same page as the key in your Decionis workspace.",
+            "inputMode": "textbox",
+            "isConfidential": false,
+            "validation": {
+              "isRequired": true,
+              "dataType": "string",
+              "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+              "patternMismatchErrorMessage": "The workspace id is a UUID, for example 00000000-0000-0000-0000-000000000000."
+            }
+          }
+        ],
+        "authenticationSchemes": [
+          {
+            "type": "ms.vss-endpoint.endpoint-auth-scheme-token",
+            "headers": [{ "name": "Authorization", "value": "Bearer {{{endpoint.apitoken}}}" }],
+            "inputDescriptors": [
+              {
+                "id": "apitoken",
+                "name": "API key",
+                "description": "A Decionis API key for the workspace. It's stored as a secret and never shown again.",
+                "inputMode": "passwordbox",
+                "isConfidential": true,
+                "validation": { "isRequired": true, "dataType": "string", "maxLength": 300 }
+              }
+            ]
+          }
+        ],
+        "helpMarkDown": "<a href=\"https://github.com/decionis/govern/tree/main/azure-devops#the-service-connection\" target=\"_blank\"><b>Where the key and the workspace id come from</b></a>"
+      }
+    },
+    {
+      "id": "govern-task",
+      "description": "Runs a command only on a Decionis ALLOW whose single-use grant the step claimed.",
+      "type": "ms.vss-distributed-task.task",
+      "targets": ["ms.vss-distributed-task.tasks"],
+      "properties": { "name": "build/govern" }
+    },
+    {
+      "id": "govern-check",
+      "description": "A check on an environment or a service connection that asks Decionis before a stage may use it.",
+      "type": "ms.vss-distributed-task.task",
+      "targets": ["ms.vss-distributed-task.tasks"],
+      "properties": { "name": "tasks/governcheck" }
+    }
+  ]
+}

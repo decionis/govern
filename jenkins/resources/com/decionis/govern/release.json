@@ -1,0 +1,12 @@
+{
+  "version": "2.2.0",
+  "tag": "v1.6.0",
+  "base": "https://github.com/decionis/agentsafe/releases/download",
+  "sha256": {
+    "darwin-arm64": "a2f7cb4b92e78d6666cbd408b3a095963245c1b25a46b453d75b2aa3673875c8",
+    "darwin-x64": "760e96b86e0673ad206d077dd1578aa2b36f0e3c9323e73e071a6c3142d2fa8c",
+    "linux-arm64": "aea507b21801f5375b957f1302d94f56192837c413a734072342f749658fb55d",
+    "linux-x64": "fb7c0c1c60d89d459ffa7b9ccff2e84594e0f7a7f4e346ec6519d0c2129a78e0",
+    "windows-x64": "cb896efe1030de2f107e457276cdd8534d0a756559e38e645be1d825fb60172a"
+  }
+}

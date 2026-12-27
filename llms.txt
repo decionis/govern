@@ -6,7 +6,16 @@ Quickstart:
 
 - Add a workflow step: `uses: decionis/govern@v2` with `api-key` (a secret), `tenant-id` (a variable), `action`, and `run` (the command the verdict gates).
 - `mode: shadow` starts the command at once and records the verdict beside it; it never fails a build.
+- `payload` carries the action's parameters. Change facts, such as whether an agent authored a pull request or what it weakened, are read by Decionis from the platform, never sent in the payload.
 - The gate is one Go binary for GitHub Actions, GitLab CI, Jenkins and any runner; its source, tests and releases are in decionis/agentsafe under govern/.
+
+Platforms:
+
+- Govern for GitHub: this Action (Production); the Govern GitHub App, registered, opening for installs once Decionis serves its handlers (Planned).
+- Govern for Azure DevOps: the Decionis Govern extension in azure-devops/ with a Govern@2 task, a Govern check and a Decionis service connection (Planned until published); the built-in Invoke REST API check against /v1/govern/checks (Planned).
+- Govern for Jenkins: the governRun shared library in jenkins/, the deploy and Terraform gate (Planned until it has run on a real Jenkins).
+- Govern for GitLab: a CI/CD component (Planned); the govern binary runs in a GitLab CI job today.
+- Only `govern run` and `govern terraform` bind the exact command to a single-use grant; a check or an approval lets a merge or a job start.
 
 Key inputs: `api-key`, `tenant-id`, `mode` (enforce | shadow), `action`, `resource`, `payload`, `environment`, `run`, `fail-on`, `escalation` (managed), `approver`, `approver-role`, `policy-file`, `comment`.
 

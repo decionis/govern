@@ -1,0 +1,297 @@
+{
+  "$schema": "https://raw.githubusercontent.com/Microsoft/azure-pipelines-task-lib/master/tasks.schema.json",
+  "id": "ddef93f6-154b-42f1-9bae-89345e3fa1a4",
+  "name": "Govern",
+  "friendlyName": "Decionis Govern",
+  "description": "Ask Decionis for ALLOW, ESCALATE or BLOCK before a command runs, and keep a signed Decision Dossier of it.",
+  "helpUrl": "https://github.com/decionis/govern/tree/main/azure-devops",
+  "helpMarkDown": "Runs `govern run` or `govern terraform`. In enforce mode the command runs only on an ALLOW whose single-use grant this step claimed. [Learn more](https://github.com/decionis/govern/tree/main/azure-devops)",
+  "category": "Deploy",
+  "author": "Decionis",
+  "visibility": ["Build", "Release"],
+  "runsOn": ["Agent"],
+  "version": {
+    "Major": 2,
+    "Minor": 0,
+    "Patch": 0
+  },
+  "minimumAgentVersion": "4.265.1",
+  "instanceNameFormat": "Govern $(action)",
+  "groups": [
+    {
+      "name": "escalationGroup",
+      "displayName": "Escalation",
+      "isExpanded": false
+    },
+    {
+      "name": "advanced",
+      "displayName": "Advanced",
+      "isExpanded": false
+    }
+  ],
+  "inputs": [
+    {
+      "name": "connection",
+      "aliases": ["decionisConnection"],
+      "type": "connectedService:decionis",
+      "label": "Decionis connection",
+      "required": true,
+      "helpMarkDown": "A `Decionis` service connection: the API URL, the workspace id and the API key."
+    },
+    {
+      "name": "command",
+      "type": "pickList",
+      "label": "Command",
+      "defaultValue": "run",
+      "required": true,
+      "options": {
+        "run": "run: gate one command",
+        "terraform": "terraform: gate terraform apply on a saved plan"
+      },
+      "helpMarkDown": "`run` gates the command in **Run**. `terraform` runs `govern terraform`, which binds the decision to the saved plan's SHA-256 (Govern 2.3.0 or later)."
+    },
+    {
+      "name": "mode",
+      "type": "pickList",
+      "label": "Mode",
+      "defaultValue": "enforce",
+      "required": true,
+      "options": {
+        "enforce": "enforce: run only on a claimed ALLOW",
+        "shadow": "shadow: run now, record the verdict beside it"
+      },
+      "helpMarkDown": "`enforce`: the command runs only on an ALLOW whose grant this step claimed. `shadow`: the command starts at once, the verdict is recorded beside it, and the step never fails because of the verdict."
+    },
+    {
+      "name": "action",
+      "type": "string",
+      "label": "Action",
+      "defaultValue": "workflow.step",
+      "required": true,
+      "helpMarkDown": "The action's type as the record names it, for example `production-deploy`, `terraform-apply`, `database-migration` (lowercase, `[a-z][a-z0-9._:-]*`)."
+    },
+    {
+      "name": "environment",
+      "type": "string",
+      "label": "Environment",
+      "defaultValue": "",
+      "required": false,
+      "helpMarkDown": "The deployment environment the action lands in, for example `production`."
+    },
+    {
+      "name": "run",
+      "type": "multiLine",
+      "label": "Run",
+      "defaultValue": "",
+      "required": false,
+      "visibleRule": "command = run",
+      "properties": {
+        "resizable": "true",
+        "rows": "3"
+      },
+      "helpMarkDown": "The command to gate, as one line for the shell. It runs through this step, so it can't run without an authorizing verdict. Leave it empty to ask for a verdict only (see **Fail on**)."
+    },
+    {
+      "name": "arguments",
+      "type": "string",
+      "label": "Arguments",
+      "defaultValue": "",
+      "required": false,
+      "helpMarkDown": "More arguments for the govern command, for example `govern terraform`'s own flags. They're passed after the subcommand."
+    },
+    {
+      "name": "payload",
+      "type": "multiLine",
+      "label": "Payload",
+      "defaultValue": "",
+      "required": false,
+      "properties": {
+        "resizable": "true",
+        "rows": "4"
+      },
+      "helpMarkDown": "A JSON object describing the action: the parameters the record keeps and policy reads, for example `{\"service\":\"api\",\"replicas\":3}`. Don't put change facts here: Decionis reads those from the platform, never from the caller."
+    },
+    {
+      "name": "resource",
+      "type": "string",
+      "label": "Resource",
+      "defaultValue": "",
+      "required": false,
+      "helpMarkDown": "What the action acts on, for example `service:api`. Default: the command."
+    },
+    {
+      "name": "comment",
+      "type": "boolean",
+      "label": "Comment on the pull request",
+      "defaultValue": "false",
+      "required": false,
+      "helpMarkDown": "Post the verdict on the pull request and update it in place (Azure Repos, Govern 2.3.0 or later). The project's build service needs **Contribute to pull requests**."
+    },
+    {
+      "name": "ai",
+      "type": "pickList",
+      "label": "AI summary",
+      "defaultValue": "on",
+      "required": false,
+      "options": {
+        "on": "on: a one-line reason and next step on held decisions",
+        "off": "off: facts only"
+      },
+      "helpMarkDown": "`off` keeps the comment and summary to the deterministic facts. The AI never lowers risk and never approves."
+    },
+    {
+      "name": "escalation",
+      "type": "pickList",
+      "label": "Escalation",
+      "defaultValue": "none",
+      "required": false,
+      "groupName": "escalationGroup",
+      "options": {
+        "none": "none: an ESCALATE ends the step as Fail on says",
+        "managed": "managed: hold the step for a person's approval"
+      },
+      "helpMarkDown": "`managed`: on an ESCALATE, Decionis asks the approver and the step holds for the answer, at most until the intent expires."
+    },
+    {
+      "name": "approver",
+      "type": "string",
+      "label": "Approver",
+      "defaultValue": "",
+      "required": false,
+      "groupName": "escalationGroup",
+      "visibleRule": "escalation = managed",
+      "helpMarkDown": "The person who approves a managed escalation."
+    },
+    {
+      "name": "approverRole",
+      "type": "string",
+      "label": "Approver role",
+      "defaultValue": "",
+      "required": false,
+      "groupName": "escalationGroup",
+      "visibleRule": "escalation = managed",
+      "helpMarkDown": "Or the role that does, for example `RELEASE_MANAGER`."
+    },
+    {
+      "name": "failOn",
+      "type": "pickList",
+      "label": "Fail on",
+      "defaultValue": "block",
+      "required": false,
+      "groupName": "advanced",
+      "options": {
+        "block": "block",
+        "escalate": "escalate",
+        "block_or_escalate": "block_or_escalate",
+        "never": "never"
+      },
+      "helpMarkDown": "For a step without **Run**: which verdicts fail it."
+    },
+    {
+      "name": "shell",
+      "type": "pickList",
+      "label": "Shell",
+      "defaultValue": "auto",
+      "required": false,
+      "groupName": "advanced",
+      "options": {
+        "auto": "default (bash; PowerShell on Windows)",
+        "bash": "bash",
+        "sh": "sh",
+        "pwsh": "pwsh",
+        "powershell": "powershell",
+        "cmd": "cmd"
+      },
+      "helpMarkDown": "The shell **Run** is written for."
+    },
+    {
+      "name": "workingDirectory",
+      "type": "filePath",
+      "label": "Working directory",
+      "defaultValue": "$(System.DefaultWorkingDirectory)",
+      "required": false,
+      "groupName": "advanced",
+      "helpMarkDown": "Where the command runs and where `DECIONIS_POLICY.md` is read from."
+    },
+    {
+      "name": "policyFile",
+      "type": "string",
+      "label": "Policy file",
+      "defaultValue": "DECIONIS_POLICY.md",
+      "required": false,
+      "groupName": "advanced",
+      "helpMarkDown": "The repository's policy file, whose path and SHA-256 travel in the intent. Clear it to send none."
+    },
+    {
+      "name": "timeout",
+      "type": "string",
+      "label": "Timeout per call",
+      "defaultValue": "20s",
+      "required": false,
+      "groupName": "advanced"
+    },
+    {
+      "name": "intentTtl",
+      "type": "string",
+      "label": "Intent lifetime",
+      "defaultValue": "5m",
+      "required": false,
+      "groupName": "advanced",
+      "helpMarkDown": "How long the intent stays decidable; at most `5m`."
+    },
+    {
+      "name": "report",
+      "type": "string",
+      "label": "Report path",
+      "defaultValue": "",
+      "required": false,
+      "groupName": "advanced",
+      "helpMarkDown": "Where to keep the JSON record of the run. Empty: a temporary file the step reads its outputs from."
+    },
+    {
+      "name": "attribution",
+      "type": "boolean",
+      "label": "Attribution footer",
+      "defaultValue": "true",
+      "required": false,
+      "groupName": "advanced",
+      "helpMarkDown": "Clear to drop the footer from the comment."
+    },
+    {
+      "name": "releaseBaseUrl",
+      "type": "string",
+      "label": "Release mirror",
+      "defaultValue": "",
+      "required": false,
+      "groupName": "advanced",
+      "helpMarkDown": "An https mirror of the release downloads, laid out as `<base>/<tag>/<archive>`. The archive is still checked against the SHA-256 this task pins."
+    }
+  ],
+  "outputVariables": [
+    { "name": "decision", "description": "ALLOW, ESCALATE or BLOCK; empty when Decionis wasn't asked." },
+    { "name": "decision_id", "description": "The decision's id." },
+    { "name": "dossier_id", "description": "The signed Decision Dossier's id." },
+    { "name": "dossier_url", "description": "The authenticated path of the dossier." },
+    { "name": "verify_url", "description": "A page anyone can open to verify the decision, when one was attached." },
+    { "name": "intent_id", "description": "The intent's id." },
+    { "name": "intent_hash", "description": "The canonical intent's SHA-256." },
+    { "name": "reason_codes", "description": "The reason codes, comma separated." },
+    { "name": "policy_version", "description": "The policy version the decision was made under." },
+    { "name": "policy_sha256", "description": "The SHA-256 of the repository policy file the intent carried." },
+    { "name": "mode", "description": "SHADOW or ENFORCEMENT." },
+    { "name": "fail_closed", "description": "true when no decision was reached and the gate refused." },
+    { "name": "executed", "description": "true when the command ran." },
+    { "name": "claimed", "description": "true when a grant was claimed for the run." },
+    { "name": "exit_code", "description": "The command's exit code." },
+    { "name": "outcome", "description": "COMMITTED, FAILED or INDETERMINATE." },
+    { "name": "finalization", "description": "RECORDED or PENDING." },
+    { "name": "govern_version", "description": "The govern version this step ran." }
+  ],
+  "execution": {
+    "Node24": {
+      "target": "dist/src/Main.js",
+      "argumentFormat": ""
+    }
+  },
+  "messages": {}
+}
