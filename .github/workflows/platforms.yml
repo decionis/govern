@@ -1,0 +1,57 @@
+name: Platforms
+
+# Govern for Azure DevOps (the extension's task) and Govern for Jenkins (the
+# shared library): their tests, and a check that both pin the same Govern
+# release as govern.release.json.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "azure-devops/**"
+      - "jenkins/**"
+      - "govern.release.json"
+      - "scripts/sync-govern-release.sh"
+      - ".github/workflows/platforms.yml"
+  pull_request:
+    paths:
+      - "azure-devops/**"
+      - "jenkins/**"
+      - "govern.release.json"
+      - "scripts/sync-govern-release.sh"
+      - ".github/workflows/platforms.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/sync-govern-release.sh --check
+
+  azure-devops:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Test the Govern task
+        working-directory: azure-devops
+        run: npm test
+      - name: Package the extension
+        working-directory: azure-devops
+        run: npm run package
+
+  jenkins:
+    runs-on: ubuntu-latest
+    # Gradle's image ships Groovy and Java; the test needs nothing else.
+    container: gradle:8.14-jdk17
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test governRun
+        run: |
+          GROOVY_CLASSPATH="$(ls /opt/gradle/lib/groovy-3*.jar):$(ls /opt/gradle/lib/groovy-json-3*.jar)" jenkins/test/run.sh
