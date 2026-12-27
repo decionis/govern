@@ -1,0 +1,12 @@
+{
+  "name": "decionis-govern-azure-devops",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Govern for Azure DevOps: the Decionis Govern extension (Govern@2 task, GovernCheck check, Decionis service connection).",
+  "license": "Apache-2.0",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "npm --prefix tasks/govern ci --no-audit --no-fund && npm --prefix tasks/govern test",
+    "package": "node scripts/build.mjs && npx --yes tfx-cli@0.24.2 extension create --root . --manifest-globs vss-extension.json --output-path out/"
+  }
+}

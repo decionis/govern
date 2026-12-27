@@ -1,0 +1,79 @@
+{
+  "$schema": "https://raw.githubusercontent.com/Microsoft/azure-pipelines-task-lib/master/tasks.schema.json",
+  "id": "92cf6e6b-34fe-47ae-bb0e-c82aff8cf27a",
+  "name": "GovernCheck",
+  "friendlyName": "Decionis Govern check",
+  "description": "Ask Decionis for ALLOW, ESCALATE or BLOCK before a stage uses this resource. ESCALATE waits for a named person's approval.",
+  "helpUrl": "https://github.com/decionis/govern/tree/main/azure-devops#the-govern-check",
+  "helpMarkDown": "Decionis decides, then calls back with the result: ALLOW passes the check, BLOCK fails it, and ESCALATE holds it until a person approves through Decionis or the check times out. This approves the stage's access to the resource; it doesn't bind the command the stage runs. Use the Govern task in the stage for that. [Learn more](https://github.com/decionis/govern/tree/main/azure-devops#the-govern-check)",
+  "category": "Deploy",
+  "author": "Decionis",
+  "visibility": ["Build", "Release"],
+  "runsOn": ["Server", "ServerGate"],
+  "version": {
+    "Major": 2,
+    "Minor": 0,
+    "Patch": 0
+  },
+  "instanceNameFormat": "Decionis Govern check: $(action)",
+  "inputs": [
+    {
+      "name": "connection",
+      "type": "connectedService:decionis",
+      "label": "Decionis connection",
+      "required": true,
+      "helpMarkDown": "A `Decionis` service connection: the API URL, the workspace id and the API key."
+    },
+    {
+      "name": "action",
+      "type": "string",
+      "label": "Action",
+      "defaultValue": "production-deploy",
+      "required": true,
+      "helpMarkDown": "The action's type as the record names it, for example `production-deploy` (lowercase, `[a-z][a-z0-9._:-]*`)."
+    },
+    {
+      "name": "environment",
+      "type": "string",
+      "label": "Environment",
+      "defaultValue": "production",
+      "required": false,
+      "helpMarkDown": "The deployment environment the stage lands in. Letters, digits, `.`, `_` and `-` only."
+    },
+    {
+      "name": "mode",
+      "type": "pickList",
+      "label": "Mode",
+      "defaultValue": "enforce",
+      "required": true,
+      "options": {
+        "enforce": "enforce: the verdict passes or fails the check",
+        "shadow": "shadow: record the verdict and always pass"
+      }
+    },
+    {
+      "name": "payload",
+      "type": "multiLine",
+      "label": "Payload",
+      "defaultValue": "{}",
+      "required": true,
+      "properties": {
+        "resizable": "true",
+        "rows": "4"
+      },
+      "helpMarkDown": "A JSON object of the action's parameters, for example `{\"service\":\"api\"}`. Decionis reads the run's facts from Azure DevOps itself; don't put them here."
+    }
+  ],
+  "execution": {
+    "HttpRequest": {
+      "Execute": {
+        "EndpointId": "$(connection)",
+        "EndpointUrl": "$(endpoint.url)/v1/govern/checks",
+        "Method": "POST",
+        "Headers": "{\"Content-Type\":\"application/json\", \"Accept\":\"application/json\", \"PlanUrl\": \"$(system.CollectionUri)\", \"ProjectId\": \"$(system.TeamProjectId)\", \"HubName\": \"$(system.HostType)\", \"PlanId\": \"$(system.PlanId)\", \"JobId\": \"$(system.JobId)\", \"TimelineId\": \"$(system.TimelineId)\", \"TaskInstanceId\": \"$(system.TaskInstanceId)\", \"AuthToken\": \"$(system.AccessToken)\"}",
+        "Body": "{\"schema_version\": \"govern.check-request/1\", \"source\": \"azure_devops_extension\", \"tenant_id\": \"$(endpoint.workspaceId)\", \"mode\": \"$(mode)\", \"action\": \"$(action)\", \"environment\": \"$(environment)\", \"payload\": $(payload), \"run\": {\"collection_uri\": \"$(system.CollectionUri)\", \"project_id\": \"$(system.TeamProjectId)\", \"build_id\": \"$(build.BuildId)\", \"stage_id\": \"$(checks.stageId)\", \"stage_attempt\": \"$(checks.stageAttempt)\"}}",
+        "WaitForCompletion": "true"
+      }
+    }
+  }
+}

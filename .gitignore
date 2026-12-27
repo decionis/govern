@@ -1,0 +1,7 @@
+# Dependencies and build output of the Azure DevOps extension and its tests.
+node_modules/
+azure-devops/tasks/govern/dist/
+azure-devops/build/
+azure-devops/out/
+*.vsix
+.DS_Store
