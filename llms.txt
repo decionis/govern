@@ -11,9 +11,9 @@ Quickstart:
 
 Platforms:
 
-- Govern for GitHub: this Action (Production); the Govern GitHub App, registration pending (Planned).
+- Govern for GitHub: this Action (Production); the Govern GitHub App, registered, opening for installs once Decionis serves its handlers (Planned).
 - Govern for Azure DevOps: the Decionis Govern extension in azure-devops/ with a Govern@2 task, a Govern check and a Decionis service connection (Planned until published); the built-in Invoke REST API check against /v1/govern/checks (Planned).
-- Govern for Jenkins: the governRun shared library in jenkins/, the deploy and Terraform gate (Beta).
+- Govern for Jenkins: the governRun shared library in jenkins/, the deploy and Terraform gate (Planned until it has run on a real Jenkins).
 - Govern for GitLab: a CI/CD component (Planned); the govern binary runs in a GitLab CI job today.
 - Only `govern run` and `govern terraform` bind the exact command to a single-use grant; a check or an approval lets a merge or a job start.
 

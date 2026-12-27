@@ -1,6 +1,6 @@
 # Govern for Jenkins
 
-**Status: Beta.** A Jenkins shared library with one step, `governRun`.
+**Status: Planned** until it has run on a real Jenkins. A Jenkins shared library with one step, `governRun`.
 
 Decionis decides whether a step may run before it runs: **ALLOW**, **ESCALATE** or **BLOCK**, with a
 signed Decision Dossier of every verdict. `governRun` is the gate for deploys and `terraform apply`
