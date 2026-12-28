@@ -118,6 +118,25 @@ inputs:
       Where to write the JSON record of the run; empty for none.
     required: false
     default: ""
+  service:
+    description: "The service the step changes, e.g. `payments`, for the change record."
+    required: false
+    default: ""
+  risk:
+    description: "The change's risk as the workflow states it: `low`, `medium`, `high` or `critical`."
+    required: false
+    default: ""
+  change-record:
+    description: >-
+      `true` (default): the intent names this job attempt as one change
+      (`context.change`), so its decisions form one Decionis change record,
+      sealed and provable offline. `false` sends none.
+    required: false
+    default: "true"
+  ai:
+    description: "`off`: ask Decionis for no AI summary. On, a BLOCK, an ESCALATE or a gated deploy gets an unsigned why and next line from the facts and paths; no code leaves the runner."
+    required: false
+    default: "on"
 
 outputs:
   decision:
@@ -202,7 +221,7 @@ runs:
   steps:
     - name: Govern the step
       id: gate
-      uses: decionis/agentsafe/govern@6d1cd93fd1f6fb0e17830958ea472286b327e735 # govern/v2.1.1, 2026-11-19
+      uses: decionis/agentsafe/govern@8ae4c727113062d9b8f2236283ff032e0f288479 # govern/v2.3.0, 2026-12-28
       with:
         api-key: ${{ inputs.api-key }}
         tenant-id: ${{ inputs.tenant-id }}
@@ -224,3 +243,7 @@ runs:
         timeout: ${{ inputs.timeout }}
         intent-ttl: ${{ inputs.intent-ttl }}
         report: ${{ inputs.report }}
+        service: ${{ inputs.service }}
+        risk: ${{ inputs.risk }}
+        change-record: ${{ inputs.change-record }}
+        ai: ${{ inputs.ai }}

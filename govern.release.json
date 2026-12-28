@@ -1,12 +1,12 @@
 {
-  "version": "2.2.0",
-  "tag": "v1.6.0",
+  "version": "2.3.0",
+  "tag": "v1.8.0",
   "base": "https://github.com/decionis/agentsafe/releases/download",
   "sha256": {
-    "darwin-arm64": "a2f7cb4b92e78d6666cbd408b3a095963245c1b25a46b453d75b2aa3673875c8",
-    "darwin-x64": "760e96b86e0673ad206d077dd1578aa2b36f0e3c9323e73e071a6c3142d2fa8c",
-    "linux-arm64": "aea507b21801f5375b957f1302d94f56192837c413a734072342f749658fb55d",
-    "linux-x64": "fb7c0c1c60d89d459ffa7b9ccff2e84594e0f7a7f4e346ec6519d0c2129a78e0",
-    "windows-x64": "cb896efe1030de2f107e457276cdd8534d0a756559e38e645be1d825fb60172a"
+    "darwin-arm64": "d383e0025ca5d65d040e23a4e31d704a87473e9c4e1f1e3fad099dc3d3e40154",
+    "darwin-x64": "a1ecf6b1ff7ebbe37404aa6088777e48512e333eccdfb6bea0d33628a2ebc7b5",
+    "linux-arm64": "4ef6157aa6474abf6679e944468b8870205fd0dc4b5d1d74af4a2a590ec3f6af",
+    "linux-x64": "73fbff15e8ba9ce8f0fa60072003ecae77de82e6059f5f77f36350f5e8553988",
+    "windows-x64": "e321e30dc58e5232ac7e92fdac4a13df8687daaaf3855e58956fc96009b0b7cd"
   }
 }
