@@ -33,10 +33,11 @@ Decionis that cannot be reached is a refusal, and the command does not run.
 | **Govern for Azure DevOps** | The Decionis Govern extension, in [`azure-devops/`](./azure-devops): a `Govern@2` task, a Govern check for **Approvals and checks**, and a `Decionis` service connection. Planned until it's published on the Visual Studio Marketplace. | Planned |
 | | Azure DevOps' built-in Invoke REST API check pointed at Decionis, with no extension, once Decionis serves `/v1/govern/checks`. | Planned |
 | **Govern for Jenkins** | The `governRun` shared library, in [`jenkins/`](./jenkins): the deploy and Terraform gate. Pull request comments come from the GitHub, GitLab or Azure DevOps side. Planned until it has run on a real Jenkins. | Planned |
-| **Govern for GitLab** | A CI/CD component. GitGovern's governed-merge flow folds into it later. Until then the `govern` binary runs in a GitLab CI job ([example](https://github.com/decionis/agentsafe/blob/master/govern/examples/gitlab-ci.yml)). | Planned |
+| **Govern for GitLab** | The CI/CD component, in [`gitlab/`](./gitlab): a `govern` job that runs the pinned, checksum-verified binary, on every GitLab tier. Planned until it has run on GitLab. | Planned |
+| | A governed merge for merge requests: Decionis reads the change from GitLab, decides, and merges exactly the approved head. | Planned |
 
 Only `govern run` and `govern terraform` bind the exact command to a single-use grant: the Action's
-`run`, the `Govern@2` task, `governRun`, and a GitLab job that runs the binary. A required check, an
+`run`, the `Govern@2` task, `governRun`, and the GitLab component's job. A required check, an
 Azure DevOps check or a deployment rule approves a merge or lets a job start; what that job then
 runs is up to the job, so pair the check with one of those steps where the command matters.
 

@@ -1,8 +1,8 @@
 name: Platforms
 
-# Govern for Azure DevOps (the extension's task) and Govern for Jenkins (the
-# shared library): their tests, and a check that both pin the same Govern
-# release as govern.release.json.
+# Govern for Azure DevOps (the extension's task), Govern for Jenkins (the
+# shared library) and Govern for GitLab (the CI/CD component): their tests,
+# and a check that all three pin the same Govern release as govern.release.json.
 
 on:
   push:
@@ -10,6 +10,7 @@ on:
     paths:
       - "azure-devops/**"
       - "jenkins/**"
+      - "gitlab/**"
       - "govern.release.json"
       - "scripts/sync-govern-release.sh"
       - ".github/workflows/platforms.yml"
@@ -17,6 +18,7 @@ on:
     paths:
       - "azure-devops/**"
       - "jenkins/**"
+      - "gitlab/**"
       - "govern.release.json"
       - "scripts/sync-govern-release.sh"
       - ".github/workflows/platforms.yml"
@@ -55,3 +57,14 @@ jobs:
       - name: Test governRun
         run: |
           GROOVY_CLASSPATH="$(ls /opt/gradle/lib/groovy-3*.jar):$(ls /opt/gradle/lib/groovy-json-3*.jar)" jenkins/test/run.sh
+
+  gitlab:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pyyaml==6.0.2
+      - name: Test the component, in its default image against the pinned release
+        run: python3 gitlab/test/component_test.py
