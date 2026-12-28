@@ -1,0 +1,89 @@
+name: GitLab Duo flow
+
+# Govern for GitLab's Duo flow (gitlab/duo): the client's tests, the flow's structure, and the
+# image the flow runs in. Pull requests build the image without pushing it. A `duo-v<version>`
+# tag pushes ghcr.io/decionis/govern-duo:<version> with a provenance attestation; the release
+# notes give its digest, which agent-config.yml pins.
+
+on:
+  push:
+    branches: [main]
+    tags: ["duo-v[0-9]+.[0-9]+.[0-9]+"]
+    paths:
+      - "gitlab/duo/**"
+      - ".github/workflows/gitlab-duo.yml"
+  pull_request:
+    paths:
+      - "gitlab/duo/**"
+      - ".github/workflows/gitlab-duo.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Test the flow's client
+        run: node --test gitlab/duo/test/govern-duo.test.mjs
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pyyaml==6.0.2
+      - name: Check the flow's structure
+        run: python3 gitlab/duo/test/flow_test.py
+
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Sign in to GitHub Container Registry
+        if: startsWith(github.ref, 'refs/tags/duo-v')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tags
+        id: tags
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/duo-v* ]]; then
+            echo "tags=ghcr.io/decionis/govern-duo:${GITHUB_REF_NAME#duo-v}" >> "$GITHUB_OUTPUT"
+            echo "push=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "tags=ghcr.io/decionis/govern-duo:check" >> "$GITHUB_OUTPUT"
+            echo "push=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: gitlab/duo/Dockerfile
+          platforms: linux/amd64
+          tags: ${{ steps.tags.outputs.tags }}
+          push: ${{ steps.tags.outputs.push == 'true' }}
+          provenance: false
+      - name: Attest
+        if: steps.tags.outputs.push == 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/decionis/govern-duo
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+      - name: Digest
+        if: steps.tags.outputs.push == 'true'
+        run: echo "::notice::ghcr.io/decionis/govern-duo@${{ steps.build.outputs.digest }}"

@@ -1,0 +1,13 @@
+# Govern for GitLab. Copy to .gitlab/duo/agent-config.yml on your project's default branch; GitLab
+# reads it only from there. Replace the image digest with the one in the release you install.
+image: ghcr.io/decionis/govern-duo@sha256:<digest from the release>
+id_tokens:
+  # The flow's only credential. Decionis accepts it only with exactly this audience.
+  GOVERN_GITLAB_ID_TOKEN:
+    aud: https://api.decionis.com/v1/govern/gitlab
+network_policy:
+  include_recommended_allowed: false
+  allow_all_unix_sockets: false
+  allowed_domains:
+    - gitlab.com
+    - api.decionis.com
