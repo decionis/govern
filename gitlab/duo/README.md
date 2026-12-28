@@ -56,14 +56,18 @@ whose audience is `https://api.decionis.com/v1/govern/gitlab`. Decionis accepts 
 3. **Create a project access token** with the `api` scope and the Developer role or above. Decionis
    uses it to read the merge request, write its note and merge. The flow's service account needs
    the Developer role or above too.
-4. **Connect the project in Decionis.** Give it the project ID, the service account's user ID, the
-   token, and a mode. Start with `shadow`, which records verdicts and never merges. Then switch to
-   `enforce`. Decionis checks the token's scope and both accounts' access before it saves anything.
-   It keeps the token sealed and never shows it again.
+4. **Connect the project in Decionis.** Open
+   [decionis.com/workspace/govern/gitlab](https://decionis.com/workspace/govern/gitlab) as a
+   workspace admin. Give it the project ID, the service account's user ID, the token, and a mode.
+   Start with `shadow`, which records verdicts and never merges. When the verdicts look right, open
+   **Change settings** on the project and switch it to `enforce`; you don't need a new token for
+   that. Decionis checks the token's scope and both accounts' access before it saves anything. It
+   keeps the token sealed and never shows it again.
 5. **Request a review.** On a merge request, assign the flow's service account as a reviewer.
 
-Connecting is available through the workspace API (`POST /public/account/workspace/govern/gitlab/projects`)
-until the workspace page ships.
+The page uses the workspace API, which you can also call yourself with an admin's session:
+`POST /v1/public/account/workspace/govern/gitlab/projects` connects a project, and
+`PATCH /v1/public/account/workspace/govern/gitlab/projects/{connectionId}` changes one.
 
 ## What you'll see
 
