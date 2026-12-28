@@ -1,0 +1,182 @@
+# Govern for GitLab: one Decionis verdict before a CI job's command runs, with a
+# signed Decision Dossier of it. In enforce mode (the default) the command runs
+# only on an ALLOW whose single-use grant this job claimed; with
+# `command: terraform` the grant is bound to the saved plan's SHA-256.
+#
+# The job installs the pinned govern binary and runs it only when three SHA-256
+# values agree: the one pinned below, the one the release's SHA256SUMS lists,
+# and the downloaded bytes'. The pin is rendered from govern.release.json by
+# scripts/sync-govern-release.sh; don't edit the GOVERN_PIN_* lines by hand.
+#
+# Needs DECIONIS_API_KEY (masked) and DECIONIS_TENANT_ID as CI/CD variables,
+# and GOVERN_GITLAB_TOKEN (api scope) for the merge request comment. Linux
+# runners only: the docker, kubernetes or shell executor. It quotes inputs with
+# GitLab's posix_escape function, so self-managed GitLab needs a version that has it.
+spec:
+  inputs:
+    job-name:
+      description: The job's name.
+      default: govern
+    stage:
+      description: The stage the job runs in.
+      default: test
+    image:
+      description: >-
+        The job's image. It needs sh, tar and sha256sum, plus curl and git; on an
+        image with apk and no curl or git, the job adds them.
+      default: alpine:3.21
+    command:
+      description: "`run` gates `run`'s command; `terraform` applies exactly the saved plan in `plan`."
+      default: run
+      options: [run, terraform]
+    run:
+      description: >-
+        The command the verdict gates, run with `shell`. Empty: no command, and
+        `fail-on` decides whether the job fails.
+      default: ""
+    plan:
+      description: "With `command: terraform`, the saved plan file."
+      default: ""
+    shell:
+      description: The shell `run` runs in.
+      default: sh
+      options: [sh, bash]
+    mode:
+      description: >-
+        `enforce`: the command runs only on a claimed ALLOW. `shadow`: it starts at
+        once, the verdict is recorded beside it, and the job never fails for the
+        gate's sake.
+      default: enforce
+      options: [enforce, shadow]
+    action:
+      description: The action's type as the record names it; Govern's default when empty.
+      default: ""
+    environment:
+      description: The deployment environment; GitLab's CI_ENVIRONMENT_NAME when empty.
+      default: ""
+    resource:
+      description: What the action acts on; the command when empty.
+      default: ""
+    payload:
+      description: A JSON object of the action's parameters.
+      default: ""
+    service:
+      description: The service the job changes, for the change record.
+      default: ""
+    risk:
+      description: The change's risk as the pipeline states it.
+      default: ""
+      options: ["", low, medium, high, critical]
+    fail-on:
+      description: "For a job without a command: which verdict fails it. Govern's default (`block`) when empty."
+      default: ""
+      options: ["", block, escalate, block_or_escalate, never]
+    escalation:
+      description: "`managed`: hold an ESCALATE for Decionis' approval flow."
+      default: ""
+      options: ["", managed]
+    approver:
+      description: Who approves a managed escalation; implies `managed`.
+      default: ""
+    approver-role:
+      description: The role that approves a managed escalation; implies `managed`.
+      default: ""
+    policy-file:
+      description: The repository policy file the decision is pinned to.
+      default: DECIONIS_POLICY.md
+    comment:
+      description: Post the verdict on the merge request (needs GOVERN_GITLAB_TOKEN).
+      type: boolean
+      default: true
+    ai:
+      description: "`off`: ask Decionis for no AI summary of a BLOCK, an ESCALATE or a gated deploy."
+      default: "on"
+      options: ["on", "off"]
+    timeout:
+      description: Per authority call.
+      default: 20s
+    intent-ttl:
+      description: How long the intent stays decidable; at most 5m.
+      default: 5m
+---
+"$[[ inputs.job-name ]]":
+  stage: $[[ inputs.stage ]]
+  image:
+    name: $[[ inputs.image ]]
+    entrypoint: [""] # an image whose entrypoint is a tool, such as hashicorp/terraform, still runs the scripts
+  variables:
+    GIT_DEPTH: "0" # the whole history, so the verdict names what the merge request changed
+    GOVERN_OUTPUT_FILE: govern.env
+    GOVERN_PIN_VERSION: "2.3.0"
+    GOVERN_PIN_TAG: "v1.8.0"
+    GOVERN_PIN_BASE: "https://github.com/decionis/agentsafe/releases/download"
+    GOVERN_SUM_LINUX_X64: "73fbff15e8ba9ce8f0fa60072003ecae77de82e6059f5f77f36350f5e8553988"
+    GOVERN_SUM_LINUX_ARM64: "4ef6157aa6474abf6679e944468b8870205fd0dc4b5d1d74af4a2a590ec3f6af"
+  before_script:
+    - |
+      if command -v apk >/dev/null 2>&1; then
+        missing=""
+        command -v curl >/dev/null 2>&1 || missing="$missing curl"
+        command -v git >/dev/null 2>&1 || missing="$missing git"
+        if [ -n "$missing" ]; then apk add --no-cache $missing >/dev/null; fi
+      fi
+    - |
+      GOVERN_BIN="$(sh -s <<'GOVERN_INSTALL'
+      set -eu
+      die() { printf 'govern: %s\n' "$*" >&2; exit 1; }
+      [ "$(uname -s)" = Linux ] || die "Govern for GitLab runs on Linux runners; this one is $(uname -s)"
+      case "$(uname -m)" in
+        x86_64 | amd64) target=linux-x64; pinned="$GOVERN_SUM_LINUX_X64" ;;
+        arm64 | aarch64) target=linux-arm64; pinned="$GOVERN_SUM_LINUX_ARM64" ;;
+        *) die "no govern archive for $(uname -m)" ;;
+      esac
+      case "$GOVERN_PIN_BASE" in https://*) ;; *) die "the release download base must be https" ;; esac
+      command -v curl >/dev/null 2>&1 || die "curl is needed to download govern"
+      command -v sha256sum >/dev/null 2>&1 || die "sha256sum is needed to verify the download"
+      name="govern-$GOVERN_PIN_VERSION-$target"
+      archive="$name.tar.gz"
+      dir="$(mktemp -d)"
+      url="$GOVERN_PIN_BASE/$GOVERN_PIN_TAG"
+      echo "Downloading $archive from release $GOVERN_PIN_TAG" >&2
+      curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$dir/$archive" "$url/$archive"
+      curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$dir/SHA256SUMS" "$url/SHA256SUMS"
+      listed="$(grep -E "^[0-9a-fA-F]{64} [ *]?$archive\$" "$dir/SHA256SUMS" | awk '{ print $1 }' | tr 'A-F' 'a-f' | sort -u)"
+      [ -n "$listed" ] || die "the release's SHA256SUMS does not list $archive; refusing to run it"
+      [ "$(printf '%s\n' "$listed" | wc -l | tr -d ' ')" = "1" ] || die "the release's SHA256SUMS lists $archive twice with different sums"
+      [ "$listed" = "$pinned" ] || die "the release's SHA256SUMS lists $listed for $archive, but this component pins $pinned; refusing to run it"
+      actual="$(sha256sum "$dir/$archive" | awk '{ print $1 }')"
+      [ "$actual" = "$pinned" ] || die "checksum mismatch for $archive (expected $pinned, got $actual); refusing to run it"
+      echo "Verified SHA-256 $actual against the pinned sum and the release's SHA256SUMS" >&2
+      tar -xzf "$dir/$archive" -C "$dir"
+      [ -x "$dir/$name/govern" ] || die "the archive did not contain the binary"
+      printf '%s\n' "$dir/$name/govern"
+      GOVERN_INSTALL
+      )" || exit 1
+    - export GOVERN_BIN
+  script:
+    - |
+      governed() { if [ -n "$2" ]; then export "$1=$2"; fi; }
+      governed GOVERN_MODE $[[ inputs.mode | posix_escape ]]
+      governed GOVERN_SHELL $[[ inputs.shell | posix_escape ]]
+      governed GOVERN_ACTION $[[ inputs.action | posix_escape ]]
+      governed GOVERN_ENVIRONMENT $[[ inputs.environment | posix_escape ]]
+      governed GOVERN_RESOURCE $[[ inputs.resource | posix_escape ]]
+      governed GOVERN_PAYLOAD $[[ inputs.payload | posix_escape ]]
+      governed GOVERN_SERVICE $[[ inputs.service | posix_escape ]]
+      governed GOVERN_RISK $[[ inputs.risk | posix_escape ]]
+      governed GOVERN_FAIL_ON $[[ inputs.fail-on | posix_escape ]]
+      governed GOVERN_ESCALATION $[[ inputs.escalation | posix_escape ]]
+      governed GOVERN_APPROVER $[[ inputs.approver | posix_escape ]]
+      governed GOVERN_APPROVER_ROLE $[[ inputs.approver-role | posix_escape ]]
+      governed GOVERN_POLICY_FILE $[[ inputs.policy-file | posix_escape ]]
+      governed GOVERN_COMMENT $[[ inputs.comment ]]
+      governed GOVERN_AI $[[ inputs.ai | posix_escape ]]
+      governed GOVERN_TIMEOUT $[[ inputs.timeout | posix_escape ]]
+      governed GOVERN_INTENT_TTL $[[ inputs.intent-ttl | posix_escape ]]
+      governed GOVERN_RUN $[[ inputs.run | posix_escape ]]
+      governed GOVERN_TERRAFORM_PLAN $[[ inputs.plan | posix_escape ]]
+      "$GOVERN_BIN" $[[ inputs.command ]]
+  artifacts:
+    when: always
+    reports:
+      dotenv: govern.env
