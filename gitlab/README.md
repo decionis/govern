@@ -117,6 +117,9 @@ The component gates what a pipeline runs. It doesn't hold a merge on its own. To
 request from merging on a held or refused verdict, run the job in merge request pipelines and turn
 on **Pipelines must succeed** in **Settings › Merge requests**.
 
+To have Decionis decide the merge itself and merge only the approved head, use the governed-merge
+Duo flow in [`duo/`](./duo).
+
 ## Tests
 
 ```sh
